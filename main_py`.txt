@@ -1,0 +1,3445 @@
+main.py`
+
+```python
+import asyncio
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import time
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl
+
+import aiosqlite
+from aiohttp import web
+from aiogram import Bot, Dispatcher, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonWebApp,
+    Message,
+    WebAppInfo,
+)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+
+# ==============================================================================
+# 1. ASOSIY SOZLAMALAR
+# ==============================================================================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9101135791:AAH5fAu6e7zRXgFFZFrSArKhWiAzgLbJX7g").strip()
+ADMIN_TELEGRAM_IDS = [
+    int(x.strip())
+    for x in os.getenv("ADMIN_TELEGRAM_IDS", "8939863862").split(",")
+    if x.strip().isdigit()
+]
+
+# Telegram ichida ochilishi uchun HTTPS havola kerak (lokal test uchun 127.0.0.1 turadi)
+WEBAPP_URL = os.getenv("WEBAPP_URL", "http://127.0.0.1:8080").strip().rstrip("/")
+MINI_APP_SHORT_NAME = os.getenv("MINI_APP_SHORT_NAME", "app").strip()
+
+# Yashirin Admin Panel manzili va paroli (ishlab chiqarishda o'zgartiring!)
+ADMIN_PATH = os.getenv("ADMIN_PATH", "adm_uz_9f8a7b6c5d4e3f2a1b0c").strip().strip("/")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "JudaKuchliMaxfiyParol2026!").strip()
+
+SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or secrets.token_hex(32)
+HOST = os.getenv("HOST", "127.0.0.1")
+PORT = int(os.getenv("PORT", "8080"))
+DB_PATH = os.getenv("DB_PATH", "data/pubg_uc.db")
+BACKUP_DIR = os.getenv("BACKUP_DIR", "backups")
+DEV_MODE = os.getenv("DEV_MODE", "false").lower() == "true"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("pubg_uc_app")
+
+
+# ==============================================================================
+# 2. XAVFSIZLIK VA VALIDATSIYA MODULI
+# ==============================================================================
+
+PUBG_ID_RE = re.compile(r"^\d{6,15}$")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(value: str | None, max_len: int = 200, allow_newlines: bool = False) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = CTRL_CHARS_RE.sub("", value)
+    if not allow_newlines:
+        cleaned = cleaned.replace("\r", " ").replace("\n", " ")
+    return cleaned.strip()[:max_len]
+
+
+def validate_pubg_id(pubg_id: str | None) -> str | None:
+    if not isinstance(pubg_id, str):
+        return None
+    s = pubg_id.strip()
+    return s if PUBG_ID_RE.fullmatch(s) else None
+
+
+def validate_url(url: str | None, max_len: int = 500) -> str | None:
+    if not isinstance(url, str):
+        return None
+    s = url.strip()
+    if len(s) > max_len or any(ch.isspace() for ch in s):
+        return None
+    if s.startswith("https://") or s.startswith("http://"):
+        return s
+    return None
+
+
+def _b64_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64_decode(data: str) -> bytes:
+    pad = "=" * ((4 - len(data) % 4) % 4)
+    return base64.urlsafe_b64decode(data + pad)
+
+
+def create_signed_token(payload: dict, secret: str) -> str:
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_b64 = _b64_encode(payload_bytes)
+    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{payload_b64}.{_b64_encode(sig)}"
+
+
+def verify_signed_token(token: str | None, secret: str, expected_role: str) -> dict | None:
+    if not token or "." not in token:
+        return None
+    try:
+        payload_b64, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(
+            secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(expected_sig, _b64_decode(sig_b64)):
+            return None
+        payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
+        if payload.get("role") != expected_role:
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def verify_telegram_init_data(init_data: str, bot_token: str, max_age: int = 86400) -> dict | None:
+    if not init_data or not bot_token:
+        return None
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True)
+        data = dict(pairs)
+        received_hash = data.pop("hash", None)
+        if not received_hash:
+            return None
+
+        auth_date = int(data.get("auth_date", "0"))
+        now = int(time.time())
+        if auth_date <= 0 or (now - auth_date) > max_age or (auth_date - now) > 120:
+            return None
+
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(data.items(), key=lambda x: x[0]))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(
+            secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None
+
+        user_raw = data.get("user")
+        if not user_raw:
+            return None
+        user = json.loads(user_raw)
+        if not isinstance(user.get("id"), int):
+            return None
+
+        return {
+            "user": user,
+            "start_param": data.get("start_param", ""),
+            "auth_date": auth_date,
+        }
+    except Exception:
+        return None
+
+
+def verify_admin_password(password: str, expected_password: str) -> bool:
+    if not password or not expected_password:
+        return False
+    h1 = hashlib.sha256(password.encode("utf-8")).digest()
+    h2 = hashlib.sha256(expected_password.encode("utf-8")).digest()
+    return hmac.compare_digest(h1, h2)
+
+
+class LoginRateLimiter:
+    """Noto'g'ri admin paroliga qarshi IP bloklash (5 urinish -> 15 daqiqa)."""
+
+    def __init__(self, max_attempts: int = 5, window_sec: int = 900, block_sec: int = 900):
+        self.max_attempts = max_attempts
+        self.window_sec = window_sec
+        self.block_sec = block_sec
+        self.attempts: dict[str, list[float]] = defaultdict(list)
+        self.blocked_until: dict[str, float] = {}
+
+    def check_blocked(self, ip: str) -> int:
+        now = time.time()
+        until = self.blocked_until.get(ip, 0)
+        if until > now:
+            return int(until - now) + 1
+        self.blocked_until.pop(ip, None)
+        return 0
+
+    def record_failure(self, ip: str) -> int:
+        now = time.time()
+        recent = [t for t in self.attempts[ip] if now - t <= self.window_sec]
+        recent.append(now)
+        self.attempts[ip] = recent
+        remaining = max(0, self.max_attempts - len(recent))
+        if len(recent) >= self.max_attempts:
+            self.blocked_until[ip] = now + self.block_sec
+            self.attempts[ip] = []
+        return remaining
+
+    def reset(self, ip: str) -> None:
+        self.attempts.pop(ip, None)
+        self.blocked_until.pop(ip, None)
+
+
+# ==============================================================================
+# 3. MA'LUMOTLAR BAZASI (SQLite + Atomik Tranzaksiyalar + Backup)
+# ==============================================================================
+
+UZ_TZ = timezone(timedelta(hours=5))
+
+WHEEL_SEGMENTS = [
+    {"uc": 5, "weight": 35.0},
+    {"uc": 7, "weight": 25.0},
+    {"uc": 10, "weight": 18.0},
+    {"uc": 12, "weight": 10.0},
+    {"uc": 15, "weight": 6.0},
+    {"uc": 20, "weight": 3.5},
+    {"uc": 35, "weight": 2.0},
+    {"uc": 60, "weight": 0.5},
+]
+
+DEFAULT_SETTINGS = {
+    "theme": "winter",
+    "tap_uc_x100": "2",               # 0.02 UC
+    "max_energy": "1000",
+    "daily_tap_limit": "3000",
+    "referral_reward_x100": "1000",    # 10.00 UC
+    "referral_min_taps": "100",
+    "min_withdraw_uc_x100": "32500",   # 325.00 UC
+    "min_withdraw_refs": "10",
+    "shop_admin_username": "admin",
+    "mandatory_channel_id": "",
+    "mandatory_channel_url": "",
+    "mandatory_channel_title": "Asosiy Telegram kanal",
+    "adsgram_block_id": "",
+    "ad_energy_reward": "250",
+}
+
+DEFAULT_SHOP_PRODUCTS = [
+    ("60 UC", 60, 14000, 1),
+    ("325 UC", 325, 65000, 2),
+    ("660 UC", 660, 128000, 3),
+    ("1800 UC", 1800, 320000, 4),
+    ("3850 UC", 3850, 640000, 5),
+    ("8100 UC", 8100, 1270000, 6),
+]
+
+
+def today_uz_str() -> str:
+    return datetime.now(UZ_TZ).strftime("%Y-%m-%d")
+
+
+class Database:
+    def __init__(self, db_path: str, backup_dir: str = "backups"):
+        self.db_path = db_path
+        self.backup_dir = backup_dir
+        self.conn: aiosqlite.Connection | None = None
+        self.write_lock = asyncio.Lock()
+
+    async def connect(self) -> None:
+        os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+        os.makedirs(self.backup_dir, exist_ok=True)
+        self.conn = await aiosqlite.connect(self.db_path, isolation_level=None)
+        self.conn.row_factory = aiosqlite.Row
+        await self.conn.execute("PRAGMA journal_mode=WAL;")
+        await self.conn.execute("PRAGMA synchronous=NORMAL;")
+        await self.conn.execute("PRAGMA busy_timeout=5000;")
+        await self.conn.execute("PRAGMA foreign_keys=ON;")
+        await self._init_schema()
+
+    async def close(self) -> None:
+        if self.conn:
+            await self.conn.close()
+            self.conn = None
+
+    @asynccontextmanager
+    async def transaction(self):
+        assert self.conn is not None
+        async with self.write_lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.conn
+                await self.conn.execute("COMMIT")
+            except Exception:
+                await self.conn.execute("ROLLBACK")
+                raise
+
+    async def fetchone(self, query: str, params: tuple = ()) -> aiosqlite.Row | None:
+        assert self.conn is not None
+        async with self.conn.execute(query, params) as cur:
+            return await cur.fetchone()
+
+    async def fetchall(self, query: str, params: tuple = ()) -> list[aiosqlite.Row]:
+        assert self.conn is not None
+        async with self.conn.execute(query, params) as cur:
+            return await cur.fetchall()
+
+    async def _init_schema(self) -> None:
+        async with self.transaction() as db:
+            await db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    balance_x100 INTEGER NOT NULL DEFAULT 0,
+                    total_earned_x100 INTEGER NOT NULL DEFAULT 0,
+                    total_taps INTEGER NOT NULL DEFAULT 0,
+                    daily_taps INTEGER NOT NULL DEFAULT 0,
+                    last_tap_date TEXT NOT NULL DEFAULT '',
+                    energy INTEGER NOT NULL DEFAULT 1000,
+                    energy_updated_at REAL NOT NULL DEFAULT 0,
+                    tap_tokens REAL NOT NULL DEFAULT 15.0,
+                    last_tap_ts REAL NOT NULL DEFAULT 0,
+                    suspicious_score INTEGER NOT NULL DEFAULT 0,
+                    referred_by INTEGER NULL,
+                    referral_rewarded INTEGER NOT NULL DEFAULT 0,
+                    active_referrals INTEGER NOT NULL DEFAULT 0,
+                    total_referrals INTEGER NOT NULL DEFAULT 0,
+                    last_spin_at REAL NOT NULL DEFAULT 0,
+                    last_ad_at REAL NOT NULL DEFAULT 0,
+                    is_banned INTEGER NOT NULL DEFAULT 0,
+                    ban_reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_active_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
+                CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active_at);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS withdrawals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    pubg_id TEXT NOT NULL,
+                    amount_x100 INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    admin_note TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    processed_at REAL NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_withdrawals_user_status ON withdrawals(user_id, status);
+
+                CREATE TABLE IF NOT EXISTS missions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    reward_x100 INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    tg_chat_id TEXT NOT NULL DEFAULT '',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_missions (
+                    user_id INTEGER NOT NULL,
+                    mission_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    completed_at REAL NULL,
+                    PRIMARY KEY (user_id, mission_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS shop_products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    uc_amount INTEGER NOT NULL,
+                    price_uzs INTEGER NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS shop_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL,
+                    uc_amount INTEGER NOT NULL,
+                    price_uzs INTEGER NOT NULL,
+                    pubg_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    processed_at REAL NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_orders_created ON shop_orders(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS spin_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    prize_x100 INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS uc_adjustments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    amount_x100 INTEGER NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            for k, v in DEFAULT_SETTINGS.items():
+                await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+            async with db.execute("SELECT COUNT(*) AS cnt FROM shop_products") as cur:
+                row = await cur.fetchone()
+                if row and row["cnt"] == 0:
+                    now = time.time()
+                    for title, uc_amount, price_uzs, order_idx in DEFAULT_SHOP_PRODUCTS:
+                        await db.execute(
+                            "INSERT INTO shop_products (title, uc_amount, price_uzs, is_active, sort_order, created_at) VALUES (?, ?, ?, 1, ?, ?)",
+                            (title, uc_amount, price_uzs, order_idx, now),
+                        )
+
+    async def get_settings(self) -> dict[str, str]:
+        rows = await self.fetchall("SELECT key, value FROM settings")
+        res = dict(DEFAULT_SETTINGS)
+        for r in rows:
+            res[r["key"]] = r["value"]
+        return res
+
+    async def upsert_user(
+        self, user_id: int, username: str, first_name: str, referrer_id: int | None = None
+    ) -> dict:
+        now = time.time()
+        today = today_uz_str()
+        async with self.transaction() as db:
+            settings_rows = await db.execute_fetchall("SELECT key, value FROM settings")
+            settings = dict(DEFAULT_SETTINGS)
+            for r in settings_rows:
+                settings[r["key"]] = r["value"]
+            max_energy = int(settings["max_energy"])
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+
+            if user is None:
+                valid_ref = None
+                if referrer_id and referrer_id != user_id:
+                    async with db.execute(
+                        "SELECT user_id, is_banned FROM users WHERE user_id = ?", (referrer_id,)
+                    ) as rcur:
+                        ref_row = await rcur.fetchone()
+                        if ref_row and ref_row["is_banned"] == 0:
+                            valid_ref = referrer_id
+                            await db.execute(
+                                "UPDATE users SET total_referrals = total_referrals + 1 WHERE user_id = ?",
+                                (valid_ref,),
+                            )
+                await db.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, first_name, balance_x100, total_earned_x100,
+                        total_taps, daily_taps, last_tap_date, energy, energy_updated_at,
+                        tap_tokens, last_tap_ts, referred_by, created_at, last_active_at
+                    ) VALUES (?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 15.0, ?, ?, ?, ?)
+                    """,
+                    (user_id, username, first_name, today, max_energy, now, now, valid_ref, now, now),
+                )
+            else:
+                elapsed = max(0.0, now - float(user["energy_updated_at"] or now))
+                regen_energy = min(max_energy, int(user["energy"]) + int(elapsed * 2.0))
+                daily_taps = user["daily_taps"] if user["last_tap_date"] == today else 0
+                await db.execute(
+                    """
+                    UPDATE users
+                    SET username = ?, first_name = ?, energy = ?, energy_updated_at = ?,
+                        daily_taps = ?, last_tap_date = ?, last_active_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (username, first_name, regen_energy, now, daily_taps, today, now, user_id),
+                )
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                return dict(await cur.fetchone())
+
+    async def process_taps(self, user_id: int, requested_count: int) -> dict:
+        now = time.time()
+        today = today_uz_str()
+        rng_count = max(0, min(int(requested_count), 25))
+
+        async with self.transaction() as db:
+            settings_rows = await db.execute_fetchall("SELECT key, value FROM settings")
+            settings = dict(DEFAULT_SETTINGS)
+            for r in settings_rows:
+                settings[r["key"]] = r["value"]
+
+            tap_uc_x100 = max(1, int(settings["tap_uc_x100"]))
+            max_energy = max(100, int(settings["max_energy"]))
+            daily_limit = max(100, int(settings["daily_tap_limit"]))
+            ref_reward_x100 = max(0, int(settings["referral_reward_x100"]))
+            ref_min_taps = max(1, int(settings["referral_min_taps"]))
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+            if not user:
+                raise ValueError("USER_NOT_FOUND")
+            if user["is_banned"]:
+                raise PermissionError(user["ban_reason"] or "Akkaunt bloklangan")
+
+            e_elapsed = max(0.0, now - float(user["energy_updated_at"] or now))
+            current_energy = min(max_energy, int(user["energy"]) + int(e_elapsed * 2.0))
+
+            daily_taps = int(user["daily_taps"]) if user["last_tap_date"] == today else 0
+            daily_rem = max(0, daily_limit - daily_taps)
+
+            t_elapsed = max(0.0, now - float(user["last_tap_ts"] or (now - 1.0)))
+            tokens = min(15.0, float(user["tap_tokens"]) + t_elapsed * 12.0)
+
+            suspicious_inc = 1 if rng_count > int(tokens) + 5 else 0
+            accepted = min(rng_count, int(tokens), current_energy, daily_rem)
+            earned_x100 = accepted * tap_uc_x100
+
+            new_tokens = max(0.0, tokens - accepted)
+            new_energy = current_energy - accepted
+            new_daily_taps = daily_taps + accepted
+            new_total_taps = int(user["total_taps"]) + accepted
+            new_balance_x100 = int(user["balance_x100"]) + earned_x100
+            new_total_earned_x100 = int(user["total_earned_x100"]) + earned_x100
+
+            referral_activated_for = None
+            new_ref_rewarded = int(user["referral_rewarded"])
+
+            if (
+                user["referred_by"] is not None
+                and new_ref_rewarded == 0
+                and new_total_taps >= ref_min_taps
+            ):
+                async with db.execute(
+                    "SELECT user_id, is_banned FROM users WHERE user_id = ?",
+                    (user["referred_by"],),
+                ) as rcur:
+                    ref_row = await rcur.fetchone()
+                if ref_row and ref_row["is_banned"] == 0:
+                    new_ref_rewarded = 1
+                    referral_activated_for = int(ref_row["user_id"])
+                    await db.execute(
+                        """
+                        UPDATE users
+                        SET balance_x100 = balance_x100 + ?,
+                            total_earned_x100 = total_earned_x100 + ?,
+                            active_referrals = active_referrals + 1
+                        WHERE user_id = ?
+                        """,
+                        (ref_reward_x100, ref_reward_x100, referral_activated_for),
+                    )
+
+            await db.execute(
+                """
+                UPDATE users
+                SET balance_x100 = ?, total_earned_x100 = ?, total_taps = ?,
+                    daily_taps = ?, last_tap_date = ?, energy = ?, energy_updated_at = ?,
+                    tap_tokens = ?, last_tap_ts = ?, suspicious_score = suspicious_score + ?,
+                    referral_rewarded = ?, last_active_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    new_balance_x100, new_total_earned_x100, new_total_taps,
+                    new_daily_taps, today, new_energy, now,
+                    new_tokens, now, suspicious_inc,
+                    new_ref_rewarded, now, user_id,
+                ),
+            )
+
+            return {
+                "accepted": accepted,
+                "balance_uc": round(new_balance_x100 / 100, 2),
+                "energy": new_energy,
+                "max_energy": max_energy,
+                "daily_taps": new_daily_taps,
+                "daily_tap_limit": daily_limit,
+                "total_taps": new_total_taps,
+                "referral_activated_for": referral_activated_for,
+                "referral_reward_uc": round(ref_reward_x100 / 100, 2),
+            }
+
+    async def spin_wheel(self, user_id: int) -> dict:
+        now = time.time()
+        rng = secrets.SystemRandom()
+        weights = [seg["weight"] for seg in WHEEL_SEGMENTS]
+        chosen_idx = rng.choices(range(len(WHEEL_SEGMENTS)), weights=weights, k=1)[0]
+        prize_uc = WHEEL_SEGMENTS[chosen_idx]["uc"]
+        prize_x100 = prize_uc * 100
+
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+            if not user:
+                raise ValueError("USER_NOT_FOUND")
+            if user["is_banned"]:
+                raise PermissionError(user["ban_reason"] or "Akkaunt bloklangan")
+
+            last_spin = float(user["last_spin_at"] or 0)
+            if last_spin > 0 and (now - last_spin) < 86400:
+                rem = int(86400 - (now - last_spin))
+                raise ValueError(f"COOLDOWN:{rem}")
+
+            new_balance_x100 = int(user["balance_x100"]) + prize_x100
+            await db.execute(
+                """
+                UPDATE users
+                SET balance_x100 = ?, total_earned_x100 = total_earned_x100 + ?,
+                    last_spin_at = ?, last_active_at = ?
+                WHERE user_id = ?
+                """,
+                (new_balance_x100, prize_x100, now, now, user_id),
+            )
+            await db.execute(
+                "INSERT INTO spin_history (user_id, prize_x100, created_at) VALUES (?, ?, ?)",
+                (user_id, prize_x100, now),
+            )
+
+            return {
+                "segment_index": chosen_idx,
+                "prize_uc": prize_uc,
+                "balance_uc": round(new_balance_x100 / 100, 2),
+                "next_spin_at": now + 86400,
+            }
+
+    async def create_withdrawal(self, user_id: int, pubg_id: str, amount_uc: float) -> dict:
+        now = time.time()
+        amount_x100 = int(round(amount_uc * 100))
+        if amount_x100 <= 0:
+            raise ValueError("Noto'g'ri UC miqdori")
+
+        async with self.transaction() as db:
+            settings_rows = await db.execute_fetchall("SELECT key, value FROM settings")
+            settings = dict(DEFAULT_SETTINGS)
+            for r in settings_rows:
+                settings[r["key"]] = r["value"]
+
+            min_uc_x100 = int(settings["min_withdraw_uc_x100"])
+            min_refs = int(settings["min_withdraw_refs"])
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+            if not user:
+                raise ValueError("Foydalanuvchi topilmadi")
+            if user["is_banned"]:
+                raise PermissionError(user["ban_reason"] or "Akkaunt bloklangan")
+
+            async with db.execute(
+                "SELECT id FROM withdrawals WHERE user_id = ? AND status = 'pending'",
+                (user_id,),
+            ) as pcur:
+                if await pcur.fetchone():
+                    raise ValueError("Sizda allaqachon kutilayotgan yechish so'rovi mavjud!")
+
+            if int(user["active_referrals"]) < min_refs:
+                raise ValueError(f"Kamida {min_refs} ta faol do'st taklif qilishingiz kerak!")
+            if amount_x100 < min_uc_x100:
+                raise ValueError(f"Minimal yechish miqdori {round(min_uc_x100 / 100, 2)} UC!")
+            if int(user["balance_x100"]) < amount_x100:
+                raise ValueError("Balansda yetarli UC mavjud emas!")
+
+            new_balance_x100 = int(user["balance_x100"]) - amount_x100
+            await db.execute(
+                "UPDATE users SET balance_x100 = ?, last_active_at = ? WHERE user_id = ?",
+                (new_balance_x100, now, user_id),
+            )
+            cur = await db.execute(
+                "INSERT INTO withdrawals (user_id, pubg_id, amount_x100, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+                (user_id, pubg_id, amount_x100, now),
+            )
+            return {
+                "withdrawal_id": cur.lastrowid,
+                "balance_uc": round(new_balance_x100 / 100, 2),
+                "amount_uc": round(amount_x100 / 100, 2),
+                "pubg_id": pubg_id,
+                "username": user["username"],
+                "first_name": user["first_name"],
+            }
+
+    async def process_withdrawal_admin(self, withdrawal_id: int, approve: bool, note: str = "") -> dict:
+        now = time.time()
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM withdrawals WHERE id = ?", (withdrawal_id,)) as cur:
+                w = await cur.fetchone()
+            if not w:
+                raise ValueError("So'rov topilmadi")
+            if w["status"] != "pending":
+                raise ValueError("Bu so'rov allaqachon ko'rib chiqilgan")
+
+            new_status = "approved" if approve else "rejected"
+            await db.execute(
+                "UPDATE withdrawals SET status = ?, admin_note = ?, processed_at = ? WHERE id = ?",
+                (new_status, note, now, withdrawal_id),
+            )
+            if not approve:
+                await db.execute(
+                    "UPDATE users SET balance_x100 = balance_x100 + ? WHERE user_id = ?",
+                    (w["amount_x100"], w["user_id"]),
+                )
+
+            return {
+                "id": withdrawal_id,
+                "user_id": int(w["user_id"]),
+                "pubg_id": w["pubg_id"],
+                "amount_uc": round(int(w["amount_x100"]) / 100, 2),
+                "status": new_status,
+                "note": note,
+            }
+
+    async def start_mission(self, user_id: int, mission_id: int) -> dict:
+        now = time.time()
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM missions WHERE id = ? AND is_active = 1", (mission_id,)) as cur:
+                m = await cur.fetchone()
+            if not m:
+                raise ValueError("Missiya topilmadi yoki faol emas")
+
+            async with db.execute(
+                "SELECT * FROM user_missions WHERE user_id = ? AND mission_id = ?",
+                (user_id, mission_id),
+            ) as ucur:
+                um = await ucur.fetchone()
+
+            if um and um["status"] == "completed":
+                raise ValueError("Bu missiya allaqachon bajarilgan")
+
+            if um is None:
+                await db.execute(
+                    "INSERT INTO user_missions (user_id, mission_id, status, started_at) VALUES (?, ?, 'started', ?)",
+                    (user_id, mission_id, now),
+                )
+                started_at = now
+            else:
+                started_at = float(um["started_at"])
+
+            wait_sec = 15 if m["type"] in ("instagram", "youtube") else 0
+            return {"mission": dict(m), "started_at": started_at, "wait_seconds": wait_sec}
+
+    async def complete_mission(self, user_id: int, mission_id: int) -> dict:
+        now = time.time()
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM missions WHERE id = ? AND is_active = 1", (mission_id,)) as cur:
+                m = await cur.fetchone()
+            if not m:
+                raise ValueError("Missiya topilmadi")
+
+            async with db.execute(
+                "SELECT * FROM user_missions WHERE user_id = ? AND mission_id = ?",
+                (user_id, mission_id),
+            ) as ucur:
+                um = await ucur.fetchone()
+
+            if um and um["status"] == "completed":
+                raise ValueError("Mukofot allaqachon olingan")
+
+            if m["type"] in ("instagram", "youtube"):
+                if not um:
+                    raise ValueError("Avval missiya havolasini oching!")
+                elapsed = now - float(um["started_at"])
+                if elapsed < 15.0:
+                    rem = int(15.0 - elapsed) + 1
+                    raise ValueError(f"Iltimos, yana {rem} soniya kuting!")
+
+            if um is None:
+                await db.execute(
+                    "INSERT INTO user_missions (user_id, mission_id, status, started_at, completed_at) VALUES (?, ?, 'completed', ?, ?)",
+                    (user_id, mission_id, now, now),
+                )
+            else:
+                await db.execute(
+                    "UPDATE user_missions SET status = 'completed', completed_at = ? WHERE user_id = ? AND mission_id = ?",
+                    (now, user_id, mission_id),
+                )
+
+            reward_x100 = int(m["reward_x100"])
+            await db.execute(
+                "UPDATE users SET balance_x100 = balance_x100 + ?, total_earned_x100 = total_earned_x100 + ?, last_active_at = ? WHERE user_id = ?",
+                (reward_x100, reward_x100, now, user_id),
+            )
+            async with db.execute("SELECT balance_x100 FROM users WHERE user_id = ?", (user_id,)) as bcur:
+                brow = await bcur.fetchone()
+
+            return {
+                "reward_uc": round(reward_x100 / 100, 2),
+                "balance_uc": round(int(brow["balance_x100"]) / 100, 2),
+            }
+
+    async def create_shop_order(self, user_id: int, product_id: int, pubg_id: str) -> dict:
+        now = time.time()
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM shop_products WHERE id = ? AND is_active = 1", (product_id,)) as cur:
+                prod = await cur.fetchone()
+            if not prod:
+                raise ValueError("Mahsulot topilmadi yoki sotuvda yo'q")
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as ucur:
+                user = await ucur.fetchone()
+            if not user:
+                raise ValueError("Foydalanuvchi topilmadi")
+            if user["is_banned"]:
+                raise PermissionError(user["ban_reason"] or "Akkaunt bloklangan")
+
+            cur = await db.execute(
+                "INSERT INTO shop_orders (user_id, product_id, uc_amount, price_uzs, pubg_id, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (user_id, product_id, prod["uc_amount"], prod["price_uzs"], pubg_id, now),
+            )
+            settings_rows = await db.execute_fetchall("SELECT value FROM settings WHERE key = 'shop_admin_username'")
+            admin_username = (settings_rows[0]["value"] if settings_rows else "admin").lstrip("@")
+            return {
+                "order_id": cur.lastrowid,
+                "uc_amount": int(prod["uc_amount"]),
+                "price_uzs": int(prod["price_uzs"]),
+                "pubg_id": pubg_id,
+                "admin_username": admin_username,
+                "username": user["username"],
+                "first_name": user["first_name"],
+            }
+
+    async def adjust_user_uc(self, user_id: int, amount_uc: float, reason: str) -> dict:
+        now = time.time()
+        delta_x100 = int(round(amount_uc * 100))
+        async with self.transaction() as db:
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+            if not user:
+                raise ValueError("Foydalanuvchi topilmadi")
+
+            new_bal = max(0, int(user["balance_x100"]) + delta_x100)
+            earned_delta = delta_x100 if delta_x100 > 0 else 0
+            await db.execute(
+                "UPDATE users SET balance_x100 = ?, total_earned_x100 = total_earned_x100 + ? WHERE user_id = ?",
+                (new_bal, earned_delta, user_id),
+            )
+            await db.execute(
+                "INSERT INTO uc_adjustments (user_id, amount_x100, reason, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, delta_x100, reason, now),
+            )
+            return {
+                "user_id": user_id,
+                "delta_uc": round(delta_x100 / 100, 2),
+                "new_balance_uc": round(new_bal / 100, 2),
+            }
+
+    async def reward_ad_energy(self, user_id: int) -> dict:
+        now = time.time()
+        async with self.transaction() as db:
+            settings_rows = await db.execute_fetchall("SELECT key, value FROM settings")
+            settings = dict(DEFAULT_SETTINGS)
+            for r in settings_rows:
+                settings[r["key"]] = r["value"]
+
+            max_energy = int(settings["max_energy"])
+            ad_reward = int(settings["ad_energy_reward"])
+
+            async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
+                user = await cur.fetchone()
+            if not user:
+                raise ValueError("Foydalanuvchi topilmadi")
+            if user["is_banned"]:
+                raise PermissionError("Akkaunt bloklangan")
+
+            if now - float(user["last_ad_at"] or 0) < 300:
+                rem = int(300 - (now - float(user["last_ad_at"])))
+                raise ValueError(f"Reklama uchun yana {rem} soniya kuting")
+
+            elapsed = max(0.0, now - float(user["energy_updated_at"] or now))
+            cur_energy = min(max_energy, int(user["energy"]) + int(elapsed * 2.0))
+            new_energy = min(max_energy, cur_energy + ad_reward)
+
+            await db.execute(
+                "UPDATE users SET energy = ?, energy_updated_at = ?, last_ad_at = ? WHERE user_id = ?",
+                (new_energy, now, now, user_id),
+            )
+            return {"energy": new_energy, "max_energy": max_energy, "added": ad_reward}
+
+    async def create_backup(self) -> str:
+        stamp = datetime.now(UZ_TZ).strftime("%Y-%m-%d_%H-%M-%S")
+        dst_path = os.path.join(self.backup_dir, f"backup_{stamp}.db")
+
+        def _do_backup() -> None:
+            with sqlite3.connect(self.db_path) as src, sqlite3.connect(dst_path) as dst:
+                src.backup(dst)
+
+        async with self.write_lock:
+            await asyncio.to_thread(_do_backup)
+
+        cutoff = time.time() - 14 * 86400
+        for fname in os.listdir(self.backup_dir):
+            fpath = os.path.join(self.backup_dir, fname)
+            if fname.startswith("backup_") and fname.endswith(".db"):
+                if os.path.getmtime(fpath) < cutoff:
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+        return os.path.basename(dst_path)
+
+
+# ==============================================================================
+# 4. TELEGRAM BOT (aiogram 3)
+# ==============================================================================
+
+router = Router()
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, db: Database, webapp_url: str) -> None:
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    username = message.from_user.username or ""
+    first_name = message.from_user.first_name or "Foydalanuvchi"
+
+    referrer_id = None
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        arg = parts[1].strip()
+        if arg.startswith("r") and arg[1:].isdigit():
+            referrer_id = int(arg[1:])
+
+    user = await db.upsert_user(uid, username, first_name, referrer_id=referrer_id)
+    if user["is_banned"]:
+        await message.answer(
+            f"🚫 <b>Akkauntingiz bloklangan.</b>\nSabab: {html.escape(user['ban_reason'] or 'Qoidabuzarlik')}"
+        )
+        return
+
+    text = (
+        f"👋 Salom, <b>{html.escape(first_name)}</b>!\n\n"
+        "🏆 <b>PUBG UC Tap-to-Earn</b> o'yiniga xush kelibsiz!\n"
+        "• Ekranga bosib UC yig'ing\n"
+        "• Kunlik barabandan 60 UC gacha yuting\n"
+        "• Do'stlarni taklif qilib bonus oling\n"
+        "• 325 UC dan boshlab PUBG ID ga yechib oling!"
+    )
+
+    if webapp_url.startswith("https://"):
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🎮 O'yinni boshlash (UC yig'ish)", web_app=WebAppInfo(url=webapp_url))]
+            ]
+        )
+        try:
+            await message.answer(text + "\n\n👇 Boshlash uchun tugmani bosing:", reply_markup=kb)
+            return
+        except TelegramBadRequest as exc:
+            logger.warning("WebApp tugmasida xatolik: %s", exc)
+
+    await message.answer(
+        text + f"\n\nℹ️ Mini App tugmasi faqat <b>HTTPS</b> manzil bilan ishlaydi.\nHozirgi manzil: <code>{html.escape(webapp_url)}</code>"
+    )
+
+
+class BotService:
+    def __init__(self, token: str, webapp_url: str, admin_ids: list[int], db: Database):
+        self.bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        self.dp = Dispatcher()
+        self.dp["db"] = db
+        self.dp["webapp_url"] = webapp_url
+        self.dp.include_router(router)
+        self.db = db
+        self.webapp_url = webapp_url
+        self.admin_ids = admin_ids
+        self.bot_username = ""
+        self._sub_cache: dict[tuple[str, int], tuple[bool, float]] = {}
+        self.broadcast_state = {"running": False, "total": 0, "sent": 0, "failed": 0}
+        self._polling_task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        me = await self.bot.get_me()
+        self.bot_username = me.username or ""
+        logger.info("Bot ishga tushdi: @%s", self.bot_username)
+
+        if self.webapp_url.startswith("https://"):
+            try:
+                await self.bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="🎮 O'ynash", web_app=WebAppInfo(url=self.webapp_url))
+                )
+            except Exception as exc:
+                logger.warning("Menu button o'rnatishda xatolik: %s", exc)
+
+        await self.bot.delete_webhook(drop_pending_updates=False)
+        self._polling_task = asyncio.create_task(self.dp.start_polling(self.bot, handle_signals=False))
+
+    async def stop(self) -> None:
+        if self._polling_task and not self._polling_task.done():
+            await self.dp.stop_polling()
+            self._polling_task.cancel()
+            try:
+                await self._polling_task
+            except asyncio.CancelledError:
+                pass
+        await self.bot.session.close()
+
+    async def is_subscribed(self, channel_id: str, user_id: int, force: bool = False) -> bool:
+        if not channel_id:
+            return True
+        now = asyncio.get_running_loop().time()
+        key = (channel_id, user_id)
+        if not force and key in self._sub_cache:
+            cached_val, ts = self._sub_cache[key]
+            if now - ts < 20.0:
+                return cached_val
+
+        chat_id: int | str = channel_id.strip()
+        if isinstance(chat_id, str) and chat_id.lstrip("-").isdigit():
+            chat_id = int(chat_id)
+
+        try:
+            member = await self.bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+            ok = member.status in (
+                ChatMemberStatus.MEMBER,
+                ChatMemberStatus.ADMINISTRATOR,
+                ChatMemberStatus.CREATOR,
+            ) or (member.status == ChatMemberStatus.RESTRICTED and bool(getattr(member, "is_member", False)))
+        except Exception as exc:
+            logger.warning("Obuna tekshirishda xatolik (%s, %s): %s", channel_id, user_id, exc)
+            ok = False
+
+        self._sub_cache[key] = (ok, now)
+        return ok
+
+    async def notify_user(self, user_id: int, text: str) -> bool:
+        try:
+            await self.bot.send_message(chat_id=user_id, text=text)
+            return True
+        except Exception:
+            return False
+
+    async def notify_admins(self, text: str) -> None:
+        for aid in self.admin_ids:
+            try:
+                await self.bot.send_message(chat_id=aid, text=text)
+            except Exception as exc:
+                logger.warning("Adminga (%s) xabar ketmadi: %s", aid, exc)
+
+    async def start_broadcast(self, text: str) -> bool:
+        if self.broadcast_state["running"]:
+            return False
+        rows = await self.db.fetchall("SELECT user_id FROM users WHERE is_banned = 0")
+        user_ids = [int(r["user_id"]) for r in rows]
+        self.broadcast_state = {"running": True, "total": len(user_ids), "sent": 0, "failed": 0}
+
+        async def _runner() -> None:
+            try:
+                for uid in user_ids:
+                    ok = await self.notify_user(uid, text)
+                    if ok:
+                        self.broadcast_state["sent"] += 1
+                    else:
+                        self.broadcast_state["failed"] += 1
+                    await asyncio.sleep(0.04)
+            finally:
+                self.broadcast_state["running"] = False
+
+        asyncio.create_task(_runner())
+        return True
+
+
+# ==============================================================================
+# 5. MINI APP VA ADMIN PANEL HTML KODLARI
+# ==============================================================================
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>PUBG UC Tap-to-Earn</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg1: #0b1d3a; --bg2: #12335e; --accent: #38bdf8; --accent2: #facc15;
+    --card: rgba(12, 24, 48, 0.72); --border: rgba(255, 255, 255, 0.14);
+    --text: #f8fafc; --muted: #cbd5e1; --success: #22c55e; --danger: #ef4444;
+  }
+  body.theme-winter { --bg1: #071933; --bg2: #113a6b; --accent: #38bdf8; --accent2: #fde047; --card: rgba(8, 25, 52, 0.74); }
+  body.theme-spring { --bg1: #0d3324; --bg2: #1d5c40; --accent: #4ade80; --accent2: #f9a8d4; --card: rgba(11, 44, 30, 0.74); }
+  body.theme-summer { --bg1: #451a03; --bg2: #b45309; --accent: #fbbf24; --accent2: #38bdf8; --card: rgba(58, 24, 6, 0.72); }
+  body.theme-autumn { --bg1: #3b1409; --bg2: #8a3412; --accent: #fb923c; --accent2: #fcd34d; --card: rgba(54, 18, 9, 0.75); }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background: linear-gradient(165deg, var(--bg1) 0%, var(--bg2) 100%);
+    transition: background 0.6s ease;
+  }
+  input, textarea { user-select: text; }
+
+  #fxCanvas { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+  .corner-deco { position: fixed; z-index: 2; pointer-events: none; font-size: 38px; opacity: 0.85; filter: drop-shadow(0 4px 10px rgba(0,0,0,0.45)); }
+  .deco-tl { top: 6px; left: 8px; }
+  .deco-tr { top: 6px; right: 8px; }
+  .deco-bl { bottom: 68px; left: 8px; }
+  .deco-br { bottom: 68px; right: 8px; }
+  body.lite-mode #fxCanvas, body.lite-mode .corner-deco { display: none; }
+
+  .app-shell {
+    position: relative; z-index: 5; height: 100%;
+    display: flex; flex-direction: column; max-width: 520px; margin: 0 auto;
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+  }
+  .topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; gap: 8px; }
+  .user-pill {
+    display: flex; align-items: center; gap: 8px; background: var(--card);
+    border: 1px solid var(--border); padding: 6px 12px; border-radius: 999px;
+    backdrop-filter: blur(8px); min-width: 0;
+  }
+  .avatar {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #0f172a; font-weight: 800; display: grid; place-items: center; font-size: 13px; flex-shrink: 0;
+  }
+  .user-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+  .top-actions { display: flex; align-items: center; gap: 6px; }
+  .icon-btn {
+    width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-size: 15px; display: grid; place-items: center;
+    cursor: pointer; backdrop-filter: blur(8px);
+  }
+  .icon-btn.active { border-color: var(--accent2); box-shadow: 0 0 10px rgba(250,204,21,0.35); }
+
+  .content { flex: 1; overflow-y: auto; padding: 4px 14px 86px; -webkit-overflow-scrolling: touch; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; animation: fadeIn 0.2s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+  .balance-box { text-align: center; margin: 4px 0 10px; }
+  .balance-label { font-size: 12px; color: var(--muted); letter-spacing: 0.5px; text-transform: uppercase; }
+  .balance-val { font-size: 34px; font-weight: 900; margin-top: 2px; display: inline-flex; align-items: center; gap: 8px; text-shadow: 0 4px 18px rgba(0,0,0,0.4); }
+  .uc-badge { display: inline-flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #facc15, #f59e0b); color: #1e293b; font-weight: 900; font-size: 14px; padding: 3px 8px; border-radius: 8px; }
+
+  .tap-stage { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; margin: 10px 0 14px; }
+  .tap-coin {
+    width: 210px; height: 210px; border-radius: 50%; border: 6px solid rgba(250, 204, 21, 0.6);
+    background: radial-gradient(circle at 35% 30%, #fde047, #d97706 72%, #78350f 100%);
+    box-shadow: 0 16px 40px rgba(0,0,0,0.5), inset 0 4px 16px rgba(255,255,255,0.45);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    cursor: pointer; touch-action: manipulation; position: relative;
+    transition: transform 0.06s cubic-bezier(.2,.8,.4,1);
+  }
+  .tap-coin:active, .tap-coin.pressed { transform: scale(0.94); }
+  .tap-coin-inner {
+    width: 170px; height: 170px; border-radius: 50%; border: 2px dashed rgba(255,255,255,0.45);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none;
+  }
+  .tap-helmet { font-size: 56px; line-height: 1; filter: drop-shadow(0 3px 6px rgba(0,0,0,0.35)); }
+  .tap-uc-text { font-size: 20px; font-weight: 900; color: #1e1b4b; margin-top: 4px; }
+  .tap-sub { font-size: 11px; font-weight: 700; color: #451a03; opacity: 0.9; }
+
+  .float-plus {
+    position: fixed; font-weight: 900; font-size: 20px; color: #fde047;
+    text-shadow: 0 2px 8px rgba(0,0,0,0.65); pointer-events: none; z-index: 50;
+    animation: floatUp 0.75s ease-out forwards;
+  }
+  @keyframes floatUp {
+    0% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+    100% { opacity: 0; transform: translate(-50%, -75px) scale(1.18); }
+  }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 12px 14px; margin-bottom: 10px; backdrop-filter: blur(10px); }
+  body.lite-mode .card, body.lite-mode .user-pill, body.lite-mode .icon-btn { backdrop-filter: none; }
+  .stat-row { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 5px; }
+  .progress-track { height: 9px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
+  .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width 0.2s ease; }
+
+  .btn {
+    width: 100%; border: none; border-radius: 12px; padding: 12px 14px;
+    font-size: 14px; font-weight: 700; cursor: pointer;
+    background: linear-gradient(135deg, var(--accent), #2563eb); color: #fff;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-gold { background: linear-gradient(135deg, #facc15, #ea580c); color: #111827; }
+  .btn-green { background: linear-gradient(135deg, #22c55e, #15803d); color: #fff; }
+  .btn-outline { background: rgba(255,255,255,0.08); border: 1px solid var(--border); color: var(--text); }
+  .btn-sm { padding: 8px 12px; font-size: 12px; width: auto; border-radius: 10px; }
+
+  .wheel-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .wheel-wrap { position: relative; width: 260px; height: 260px; margin: 12px auto; }
+  .wheel-pointer {
+    position: absolute; top: -10px; left: 50%; transform: translateX(-50%); width: 0; height: 0; z-index: 4;
+    border-left: 12px solid transparent; border-right: 12px solid transparent; border-top: 22px solid #ef4444;
+    filter: drop-shadow(0 2px 4px rgba(0,0,0,0.5));
+  }
+  #wheelCanvas {
+    width: 260px; height: 260px; border-radius: 50%; border: 5px solid #fde047;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.5); transition: transform 4.2s cubic-bezier(0.12, 0.85, 0.18, 1);
+  }
+
+  .list-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 11px 12px; border-radius: 14px; background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border); margin-bottom: 8px;
+  }
+  .item-info { min-width: 0; flex: 1; }
+  .item-title { font-size: 14px; font-weight: 700; margin-bottom: 3px; }
+  .item-sub { font-size: 12px; color: var(--muted); }
+
+  .shop-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .shop-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px 10px; text-align: center; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
+  }
+  .shop-uc { font-size: 20px; font-weight: 900; color: #fde047; }
+  .shop-price { font-size: 13px; color: var(--muted); font-weight: 700; }
+
+  .field-label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; font-weight: 600; }
+  .input {
+    width: 100%; padding: 11px 12px; border-radius: 12px; border: 1px solid var(--border);
+    background: rgba(0,0,0,0.28); color: #fff; font-size: 14px; outline: none;
+  }
+  .input:focus { border-color: var(--accent); }
+
+  .bottom-nav {
+    position: fixed; bottom: 0; left: 50%; transform: translateX(-50%); width: 100%; max-width: 520px; z-index: 20;
+    background: rgba(10, 18, 34, 0.92); backdrop-filter: blur(12px); border-top: 1px solid var(--border);
+    display: grid; grid-template-columns: repeat(5, 1fr); padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+  }
+  .nav-btn {
+    background: none; border: none; color: var(--muted); display: flex; flex-direction: column;
+    align-items: center; gap: 2px; font-size: 10px; font-weight: 600; cursor: pointer; padding: 4px 2px;
+  }
+  .nav-btn span.ico { font-size: 19px; line-height: 1.1; }
+  .nav-btn.active { color: var(--accent2); }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 80; background: rgba(2, 6, 23, 0.78);
+    backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    width: 100%; max-width: 400px; max-height: 86vh; overflow-y: auto;
+    background: #0f172a; border: 1px solid var(--border); border-radius: 20px; padding: 18px; position: relative;
+  }
+  .modal-close {
+    position: absolute; top: 12px; right: 12px; background: rgba(255,255,255,0.1);
+    border: none; color: #fff; width: 30px; height: 30px; border-radius: 50%; cursor: pointer; font-size: 15px;
+  }
+  .toast {
+    position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 120;
+    background: #0f172a; color: #fff; border: 1px solid var(--accent); padding: 10px 16px;
+    border-radius: 999px; font-size: 13px; font-weight: 600; box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+    display: none; max-width: 90%; text-align: center;
+  }
+  .toast.show { display: block; animation: fadeIn 0.2s; }
+  .pill-ok { color: #4ade80; font-weight: 700; font-size: 12px; }
+  .pill-wait { color: #facc15; font-weight: 700; font-size: 12px; }
+  .pill-bad { color: #f87171; font-weight: 700; font-size: 12px; }
+</style>
+</head>
+<body class="theme-winter">
+
+<canvas id="fxCanvas"></canvas>
+<div class="corner-deco deco-tl" id="decoTL">🎄</div>
+<div class="corner-deco deco-tr" id="decoTR">✨</div>
+<div class="corner-deco deco-bl" id="decoBL">❄️</div>
+<div class="corner-deco deco-br" id="decoBR">🎄</div>
+<div class="toast" id="toast"></div>
+
+<div class="app-shell">
+  <header class="topbar">
+    <div class="user-pill">
+      <div class="avatar" id="userAvatar">P</div>
+      <div class="user-name" id="userName">Yuklanmoqda...</div>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="btnSound" title="Musiqa va ovoz">🔊</button>
+      <button class="icon-btn" id="btnLite" title="Yengil rejim">⚡</button>
+      <button class="icon-btn" id="btnTerms" title="Qoidalar va shartlar">📜</button>
+    </div>
+  </header>
+
+  <main class="content">
+    <section class="tab-pane active" id="tab-game">
+      <div class="balance-box">
+        <div class="balance-label">Sizning balansingiz</div>
+        <div class="balance-val"><span id="balanceText">0.00</span><span class="uc-badge">UC</span></div>
+      </div>
+
+      <div class="card">
+        <div class="wheel-banner">
+          <div>
+            <div style="font-weight:800;font-size:14px;">🎡 Kunlik Baraban</div>
+            <div style="font-size:12px;color:var(--muted);" id="wheelCooldownText">5 dan 60 UC gacha yuting!</div>
+          </div>
+          <button class="btn btn-gold btn-sm" id="btnOpenWheel">Aylantirish</button>
+        </div>
+      </div>
+
+      <div class="tap-stage">
+        <div class="tap-coin" id="tapCoin">
+          <div class="tap-coin-inner">
+            <div class="tap-helmet">🪖</div>
+            <div class="tap-uc-text" id="tapRewardHint">+0.02 UC</div>
+            <div class="tap-sub">BOSING!</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="stat-row"><span>⚡ Energiya</span><span id="energyText">1000 / 1000</span></div>
+        <div class="progress-track"><div class="progress-fill" id="energyBar" style="width:100%"></div></div>
+        <div class="stat-row" style="margin-top:10px;"><span>🎯 Bugungi limit</span><span id="dailyText">0 / 3000</span></div>
+        <div class="progress-track"><div class="progress-fill" id="dailyBar" style="width:0%"></div></div>
+      </div>
+
+      <div class="card" id="adEnergyCard" style="display:none;">
+        <div class="wheel-banner">
+          <div>
+            <div style="font-weight:700;font-size:13px;">🎬 Reklama ko'rib energiya oling</div>
+            <div style="font-size:11px;color:var(--muted);" id="adEnergyHint">+250 energiya</div>
+          </div>
+          <button class="btn btn-green btn-sm" id="btnWatchAd">Olish</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-pane" id="tab-missions">
+      <div class="card">
+        <div style="font-size:16px;font-weight:800;">🎯 Missiyalar</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:3px;">Vazifalarni bajaring va qo'shimcha UC ishlang.</div>
+      </div>
+      <div id="missionsList"></div>
+    </section>
+
+    <section class="tab-pane" id="tab-friends">
+      <div class="card">
+        <div style="font-size:16px;font-weight:800;">👥 Do'stlarni taklif qilish</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px;" id="refRuleText">Har bir faol do'st uchun 10 UC beriladi!</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
+          <div style="background:rgba(255,255,255,0.06);padding:10px;border-radius:12px;text-align:center;">
+            <div style="font-size:20px;font-weight:900;" id="refTotalCount">0</div>
+            <div style="font-size:11px;color:var(--muted);">Jami takliflar</div>
+          </div>
+          <div style="background:rgba(255,255,255,0.06);padding:10px;border-radius:12px;text-align:center;">
+            <div style="font-size:20px;font-weight:900;color:#4ade80;" id="refActiveCount">0</div>
+            <div style="font-size:11px;color:var(--muted);">Faol do'stlar</div>
+          </div>
+        </div>
+        <label class="field-label">Sizning referal havolangiz:</label>
+        <input class="input" id="refLinkInput" readonly>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">
+          <button class="btn btn-outline" id="btnCopyRef">📋 Nusxalash</button>
+          <button class="btn btn-gold" id="btnShareRef">📤 Ulashish</button>
+        </div>
+      </div>
+      <div class="card">
+        <div style="font-weight:800;font-size:14px;margin-bottom:8px;">Taklif qilingan do'stlar</div>
+        <div id="friendsList"></div>
+      </div>
+    </section>
+
+    <section class="tab-pane" id="tab-shop">
+      <div class="card">
+        <div style="font-size:16px;font-weight:800;">🛒 UC Do'kon (Midasbuy)</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:3px;">Paketni tanlang, PUBG ID kiriting va admin bilan bog'laning.</div>
+      </div>
+      <div class="shop-grid" id="shopGrid"></div>
+    </section>
+
+    <section class="tab-pane" id="tab-withdraw">
+      <div class="card">
+        <div style="font-size:16px;font-weight:800;">💸 UC Yechib olish</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px;">Taxminan 24 soat ichida UC balansingizga tashlanadi.</div>
+        <div style="margin-top:10px;">
+          <div class="stat-row"><span>💎 Minimal UC talabi</span><span id="wReqUc">0 / 325 UC</span></div>
+          <div class="progress-track"><div class="progress-fill" id="wBarUc" style="width:0%"></div></div>
+          <div class="stat-row" style="margin-top:10px;"><span>👥 Faol do'stlar talabi</span><span id="wReqRefs">0 / 10</span></div>
+          <div class="progress-track"><div class="progress-fill" id="wBarRefs" style="width:0%"></div></div>
+        </div>
+        <label class="field-label">PUBG Mobile ID (faqat raqam):</label>
+        <input class="input" id="wPubgId" type="text" inputmode="numeric" placeholder="Masalan: 5123456789">
+        <label class="field-label">Yechiladigan UC miqdori:</label>
+        <input class="input" id="wAmount" type="number" step="1" min="1" placeholder="325">
+        <button class="btn btn-gold" id="btnWithdraw" style="margin-top:12px;">💸 So'rov yuborish</button>
+      </div>
+      <div class="card">
+        <div style="font-weight:800;font-size:14px;margin-bottom:8px;">So'rovlar tarixi</div>
+        <div id="withdrawHistory"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="game"><span class="ico">🎮</span><span>O'yin</span></button>
+    <button class="nav-btn" data-tab="missions"><span class="ico">🎯</span><span>Missiya</span></button>
+    <button class="nav-btn" data-tab="friends"><span class="ico">👥</span><span>Do'stlar</span></button>
+    <button class="nav-btn" data-tab="shop"><span class="ico">🛒</span><span>Do'kon</span></button>
+    <button class="nav-btn" data-tab="withdraw"><span class="ico">💸</span><span>Yechish</span></button>
+  </nav>
+</div>
+
+<div class="modal-backdrop" id="wheelModal">
+  <div class="modal-box" style="text-align:center;">
+    <button class="modal-close" onclick="closeModal('wheelModal')">✕</button>
+    <div style="font-size:18px;font-weight:900;">🎡 Kunlik Baraban</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:3px;">Kuniga 1 marta aylantiring!</div>
+    <div class="wheel-wrap"><div class="wheel-pointer"></div><canvas id="wheelCanvas" width="260" height="260"></canvas></div>
+    <button class="btn btn-gold" id="btnSpinNow">Aylantirish!</button>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="shopModal">
+  <div class="modal-box">
+    <button class="modal-close" onclick="closeModal('shopModal')">✕</button>
+    <div style="font-size:17px;font-weight:800;" id="shopModalTitle">UC Sotib olish</div>
+    <div style="font-size:13px;color:var(--accent2);font-weight:700;margin-top:4px;" id="shopModalPrice"></div>
+    <label class="field-label">PUBG Mobile ID raqamingiz:</label>
+    <input class="input" id="shopPubgId" type="text" inputmode="numeric" placeholder="Masalan: 5123456789">
+    <div style="font-size:11px;color:var(--muted);margin-top:8px;">Buyurtma bazaga yoziladi va admin lichkasi tayyor xabar bilan ochiladi.</div>
+    <button class="btn btn-gold" id="btnConfirmBuy" style="margin-top:12px;">🛒 Sotib olish</button>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="termsModal">
+  <div class="modal-box">
+    <button class="modal-close" onclick="closeModal('termsModal')">✕</button>
+    <div style="font-size:17px;font-weight:900;margin-bottom:8px;">📜 Qoidalar va Shartlar</div>
+    <div style="font-size:13px;line-height:1.55;color:var(--muted);">
+      <p><b>1. Umumiy qoidalar:</b> O'yinda halol tarzda bosib, missiyalar bajarib va haqiqiy do'stlarni taklif qilib UC yig'ish mumkin.</p>
+      <p><b>2. UC yechish muddati:</b> So'rovlar adminlar tomonidan tekshirilib, <b>taxminan 24 soat ichida</b> PUBG ID ga tushiriladi.</p>
+      <p><b>3. Taqiqlangan harakatlar:</b> Avto-klikerlar, skriptlar, ko'p akkaunt va soxta referallar qat'iyan man etiladi.</p>
+      <p><b>4. Jazo choralari:</b> Qoidabuzarlik aniqlanganda akkaunt butunlay bloklanadi.</p>
+    </div>
+    <button class="btn btn-outline" onclick="closeModal('termsModal')" style="margin-top:8px;">Tushunarli</button>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="subModal" style="z-index:100;">
+  <div class="modal-box" style="text-align:center;">
+    <div style="font-size:40px;margin-bottom:6px;">📢</div>
+    <div style="font-size:17px;font-weight:900;">Majburiy obuna</div>
+    <div style="font-size:13px;color:var(--muted);margin:8px 0 14px;" id="subModalDesc">O'yinni davom ettirish uchun kanalga obuna bo'ling!</div>
+    <a class="btn btn-gold" id="btnSubLink" href="#" target="_blank" style="text-decoration:none;margin-bottom:8px;">Kanalga obuna bo'lish</a>
+    <button class="btn btn-green" id="btnSubCheck">🔄 Tekshirish</button>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="banModal" style="z-index:110;">
+  <div class="modal-box" style="text-align:center;">
+    <div style="font-size:44px;">🚫</div>
+    <div style="font-size:18px;font-weight:900;color:#f87171;margin-top:6px;">Akkaunt bloklangan</div>
+    <div style="font-size:13px;color:var(--muted);margin-top:8px;" id="banReasonText"></div>
+  </div>
+</div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+if (tg) { tg.ready(); tg.expand(); if (typeof tg.disableVerticalSwipes === 'function') tg.disableVerticalSwipes(); }
+
+const state = {
+  token: null, user: null, config: null,
+  soundOn: localStorage.getItem('pubg_sound') !== '0',
+  liteMode: localStorage.getItem('pubg_lite') === '1',
+  pendingTaps: 0, tapTimer: null, sendingTap: false,
+  selectedProduct: null, wheelAngle: 0, spinning: false, missionTimers: {},
+};
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(window._toastT);
+  window._toastT = setTimeout(() => el.classList.remove('show'), 2800);
+}
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function escHtml(s) { return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+async function api(url, method = 'GET', body = null, keepalive = false) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+  const opts = { method, headers, keepalive };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({ ok: false, error: 'Server xatoligi' }));
+  if (!res.ok || !data.ok) {
+    if (res.status === 403 && data.error && data.error.includes('bloklangan')) {
+      document.getElementById('banReasonText').textContent = data.error;
+      openModal('banModal');
+    }
+    throw new Error(data.error || 'Xatolik yuz berdi');
+  }
+  return data;
+}
+
+const audioSys = {
+  ctx: null, started: false, musicTimer: null, step: 0,
+  ensure() {
+    if (!this.ctx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) this.ctx = new AC(); }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+  },
+  onFirstGesture() { this.ensure(); if (!this.started) { this.started = true; this.startMusicLoop(); } },
+  playTap() {
+    if (!state.soundOn) return; this.ensure(); if (!this.ctx) return;
+    const now = this.ctx.currentTime, osc = this.ctx.createOscillator(), gain = this.ctx.createGain();
+    osc.type = 'sine'; osc.frequency.setValueAtTime(520, now); osc.frequency.exponentialRampToValueAtTime(860, now + 0.055);
+    gain.gain.setValueAtTime(0.11, now); gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    osc.connect(gain); gain.connect(this.ctx.destination); osc.start(now); osc.stop(now + 0.07);
+  },
+  playWin() {
+    if (!state.soundOn) return; this.ensure(); if (!this.ctx) return;
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+      const now = this.ctx.currentTime + i * 0.08, osc = this.ctx.createOscillator(), gain = this.ctx.createGain();
+      osc.type = 'triangle'; osc.frequency.setValueAtTime(freq, now);
+      gain.gain.setValueAtTime(0.12, now); gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      osc.connect(gain); gain.connect(this.ctx.destination); osc.start(now); osc.stop(now + 0.26);
+    });
+  },
+  playNote(freq, dur = 0.6, vol = 0.025, type = 'sine') {
+    if (!this.ctx || !state.soundOn || document.visibilityState !== 'visible') return;
+    const now = this.ctx.currentTime, osc = this.ctx.createOscillator(), gain = this.ctx.createGain();
+    osc.type = type; osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.0001, now); gain.gain.linearRampToValueAtTime(vol, now + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(gain); gain.connect(this.ctx.destination); osc.start(now); osc.stop(now + dur + 0.05);
+  },
+  startMusicLoop() {
+    clearInterval(this.musicTimer);
+    const scales = {
+      winter: [293.66, 349.23, 440.00, 523.25, 587.33, 523.25, 440.00, 349.23],
+      spring: [392.00, 440.00, 493.88, 587.33, 659.25, 587.33, 493.88, 440.00],
+      summer: [261.63, 329.63, 392.00, 440.00, 523.25, 440.00, 392.00, 329.63],
+      autumn: [220.00, 261.63, 329.63, 392.00, 349.23, 329.63, 293.66, 261.63],
+    };
+    this.musicTimer = setInterval(() => {
+      if (!state.soundOn || !this.started || document.visibilityState !== 'visible') return;
+      const theme = (state.config && state.config.theme) || 'winter';
+      const notes = scales[theme] || scales.winter;
+      const f = notes[this.step % notes.length]; this.step++;
+      if (theme === 'spring' && this.step % 6 === 0) {
+        this.playNote(1320, 0.14, 0.014, 'sine');
+        setTimeout(() => this.playNote(1660, 0.16, 0.012, 'sine'), 110);
+      } else {
+        this.playNote(f, 0.75, 0.022, theme === 'summer' ? 'triangle' : 'sine');
+      }
+    }, 750);
+  }
+};
+
+const fx = {
+  particles: [], theme: 'winter',
+  init() {
+    const c = document.getElementById('fxCanvas');
+    const resize = () => { c.width = window.innerWidth; c.height = window.innerHeight; };
+    resize(); window.addEventListener('resize', resize);
+    this.spawn(); this.loop();
+  },
+  spawn() {
+    this.particles = [];
+    const count = state.liteMode ? 0 : 28;
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: Math.random() * window.innerWidth, y: Math.random() * window.innerHeight,
+        r: 2 + Math.random() * 4.5, vy: 0.6 + Math.random() * 1.3,
+        vx: -0.4 + Math.random() * 0.8, a: Math.random() * Math.PI * 2,
+      });
+    }
+  },
+  loop() {
+    const c = document.getElementById('fxCanvas'), ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, c.width, c.height);
+    if (!state.liteMode) {
+      for (const p of this.particles) {
+        p.y += p.vy; p.x += p.vx + Math.sin(p.a) * 0.3; p.a += 0.02;
+        if (p.y > c.height + 10) { p.y = -10; p.x = Math.random() * c.width; }
+        if (p.x > c.width + 10) p.x = -10;
+        if (p.x < -10) p.x = c.width + 10;
+        ctx.save();
+        if (this.theme === 'winter') { ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 0.65, 0, Math.PI * 2); ctx.fill(); }
+        else if (this.theme === 'spring') { ctx.fillStyle = 'rgba(249,168,212,0.75)'; ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r, p.r * 0.55, p.a, 0, Math.PI * 2); ctx.fill(); }
+        else if (this.theme === 'summer') { ctx.fillStyle = 'rgba(253,224,71,0.35)'; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 0.9, 0, Math.PI * 2); ctx.fill(); }
+        else { ctx.fillStyle = p.r > 4 ? 'rgba(251,146,60,0.8)' : 'rgba(250,204,21,0.75)'; ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r * 1.1, p.r * 0.6, p.a, 0, Math.PI * 2); ctx.fill(); }
+        ctx.restore();
+      }
+    }
+    requestAnimationFrame(() => this.loop());
+  }
+};
+
+function applyTheme(theme) {
+  document.body.classList.remove('theme-winter', 'theme-spring', 'theme-summer', 'theme-autumn');
+  document.body.classList.add('theme-' + (theme || 'winter'));
+  fx.theme = theme || 'winter';
+  const decos = { winter: ['🎄','✨','❄️','🎄'], spring: ['🌸','🐦','🌷','🌿'], summer: ['☀️','🌴','🌊','🏖️'], autumn: ['🍁','🌳','🍂','🍁'] }[theme] || ['🎄','✨','❄️','🎄'];
+  document.getElementById('decoTL').textContent = decos[0];
+  document.getElementById('decoTR').textContent = decos[1];
+  document.getElementById('decoBL').textContent = decos[2];
+  document.getElementById('decoBR').textContent = decos[3];
+}
+
+function renderUserUI() {
+  const u = state.user, cfg = state.config;
+  if (!u || !cfg) return;
+  document.getElementById('userName').textContent = u.first_name || u.username || 'Foydalanuvchi';
+  document.getElementById('userAvatar').textContent = (u.first_name || 'P')[0].toUpperCase();
+  document.getElementById('balanceText').textContent = Number(u.balance_uc).toFixed(2);
+  document.getElementById('tapRewardHint').textContent = `+${Number(cfg.tap_uc).toFixed(2)} UC`;
+  document.getElementById('energyText').textContent = `${u.energy} / ${u.max_energy}`;
+  document.getElementById('energyBar').style.width = Math.min(100, (u.energy / u.max_energy) * 100) + '%';
+  document.getElementById('dailyText').textContent = `${u.daily_taps} / ${u.daily_tap_limit}`;
+  document.getElementById('dailyBar').style.width = Math.min(100, (u.daily_taps / u.daily_tap_limit) * 100) + '%';
+  if (cfg.adsgram_block_id) {
+    document.getElementById('adEnergyCard').style.display = 'block';
+    document.getElementById('adEnergyHint').textContent = `+${cfg.ad_energy_reward} energiya`;
+  } else document.getElementById('adEnergyCard').style.display = 'none';
+  document.getElementById('wReqUc').textContent = `${Number(u.balance_uc).toFixed(2)} / ${cfg.min_withdraw_uc} UC`;
+  document.getElementById('wBarUc').style.width = Math.min(100, (u.balance_uc / cfg.min_withdraw_uc) * 100) + '%';
+  document.getElementById('wReqRefs').textContent = `${u.active_referrals} / ${cfg.min_withdraw_refs}`;
+  document.getElementById('wBarRefs').style.width = Math.min(100, (u.active_referrals / cfg.min_withdraw_refs) * 100) + '%';
+}
+
+function updateWheelCooldown() {
+  if (!state.user) return;
+  const txt = document.getElementById('wheelCooldownText'), btn = document.getElementById('btnOpenWheel'), btnSpin = document.getElementById('btnSpinNow');
+  const rem = Math.max(0, Math.floor((state.user.next_spin_at || 0) - Date.now() / 1000));
+  if (state.user.can_spin || rem <= 0) {
+    txt.textContent = 'Tayyor! 5 dan 60 UC gacha yuting!'; btn.textContent = 'Aylantirish'; btnSpin.disabled = false;
+  } else {
+    const h = String(Math.floor(rem / 3600)).padStart(2, '0'), m = String(Math.floor((rem % 3600) / 60)).padStart(2, '0'), s = String(rem % 60).padStart(2, '0');
+    txt.textContent = `Keyingi urinish: ${h}:${m}:${s}`; btn.textContent = `${h}:${m}:${s}`; btnSpin.disabled = true;
+  }
+}
+
+function spawnFloatPlus(x, y, text) {
+  if (state.liteMode) return;
+  const el = document.createElement('div');
+  el.className = 'float-plus'; el.textContent = text;
+  el.style.left = x + 'px'; el.style.top = (y - 16) + 'px';
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 750);
+}
+
+async function flushTaps(keepalive = false) {
+  if (state.pendingTaps <= 0 || state.sendingTap) return;
+  const batch = Math.min(25, state.pendingTaps);
+  state.pendingTaps -= batch; state.sendingTap = true;
+  try {
+    const res = await api('/api/tap', 'POST', { count: batch }, keepalive);
+    state.user.balance_uc = res.balance_uc; state.user.energy = res.energy;
+    state.user.max_energy = res.max_energy; state.user.daily_taps = res.daily_taps;
+    state.user.daily_tap_limit = res.daily_tap_limit; state.user.total_taps = res.total_taps;
+    renderUserUI();
+  } catch (err) { showToast(err.message); }
+  finally {
+    state.sendingTap = false;
+    if (state.pendingTaps > 0 && !keepalive) flushTaps();
+  }
+}
+
+const tapCoin = document.getElementById('tapCoin');
+tapCoin.addEventListener('pointerdown', (e) => {
+  e.preventDefault(); audioSys.onFirstGesture();
+  if (!state.user || !state.config) return;
+  if (state.user.energy <= 0) return showToast('Energiya tugadi! Biroz kuting.');
+  if (state.user.daily_taps >= state.user.daily_tap_limit) return showToast('Bugungi kunlik tap limiti tugadi!');
+  state.user.energy = Math.max(0, state.user.energy - 1);
+  state.user.daily_taps += 1;
+  state.user.balance_uc = Number((state.user.balance_uc + state.config.tap_uc).toFixed(2));
+  state.pendingTaps += 1; renderUserUI();
+  audioSys.playTap();
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
+  spawnFloatPlus(e.clientX, e.clientY, `+${Number(state.config.tap_uc).toFixed(2)}`);
+  tapCoin.classList.add('pressed'); setTimeout(() => tapCoin.classList.remove('pressed'), 80);
+  if (state.pendingTaps >= 12) { clearTimeout(state.tapTimer); flushTaps(); }
+  else { clearTimeout(state.tapTimer); state.tapTimer = setTimeout(() => flushTaps(), 450); }
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushTaps(true); });
+window.addEventListener('pagehide', () => flushTaps(true));
+
+function drawWheel(segments) {
+  const c = document.getElementById('wheelCanvas'), ctx = c.getContext('2d');
+  const n = segments.length, arc = (2 * Math.PI) / n;
+  const colors = ['#1d4ed8', '#0f766e', '#b45309', '#7e22ce', '#0369a1', '#be123c', '#15803d', '#eab308'];
+  ctx.clearRect(0, 0, 260, 260);
+  for (let i = 0; i < n; i++) {
+    const start = i * arc - Math.PI / 2;
+    ctx.beginPath(); ctx.moveTo(130, 130); ctx.arc(130, 130, 126, start, start + arc); ctx.closePath();
+    ctx.fillStyle = colors[i % colors.length]; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.save(); ctx.translate(130, 130); ctx.rotate(start + arc / 2);
+    ctx.fillStyle = i === n - 1 ? '#111827' : '#ffffff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText(segments[i] + ' UC', 110, 5); ctx.restore();
+  }
+}
+document.getElementById('btnOpenWheel').onclick = () => { audioSys.onFirstGesture(); openModal('wheelModal'); };
+document.getElementById('btnSpinNow').onclick = async () => {
+  if (state.spinning) return;
+  audioSys.onFirstGesture(); state.spinning = true;
+  const btn = document.getElementById('btnSpinNow'); btn.disabled = true;
+  try {
+    const res = await api('/api/spin', 'POST', {});
+    const segAngle = 360 / state.config.wheel_segments.length;
+    const targetMod = 360 - (res.segment_index * segAngle + segAngle / 2);
+    const delta = (targetMod - (state.wheelAngle % 360) + 360) % 360;
+    state.wheelAngle += 360 * 6 + delta;
+    document.getElementById('wheelCanvas').style.transform = `rotate(${state.wheelAngle}deg)`;
+    setTimeout(() => {
+      state.user.balance_uc = res.balance_uc; state.user.next_spin_at = res.next_spin_at; state.user.can_spin = false;
+      renderUserUI(); updateWheelCooldown(); audioSys.playWin();
+      if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
+      showToast(`🎉 Tabriklaymiz! +${res.prize_uc} UC yutdingiz!`);
+      state.spinning = false;
+    }, 4300);
+  } catch (err) { showToast(err.message); state.spinning = false; btn.disabled = false; }
+};
+
+async function loadMissions() {
+  const el = document.getElementById('missionsList');
+  el.innerHTML = '<div class="card">Yuklanmoqda...</div>';
+  try {
+    const res = await api('/api/missions');
+    if (!res.missions.length) return el.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);">Hozircha missiyalar yo\'q</div>';
+    el.innerHTML = res.missions.map(m => {
+      const ico = m.type === 'youtube' ? '▶️' : m.type === 'instagram' ? '📸' : '✈️';
+      let act = m.status === 'completed' ? '<span class="pill-ok">Bajarildi ✅</span>'
+        : m.status === 'started' ? `<button class="btn btn-green btn-sm" onclick="claimMission(${m.id},'${m.type}')">Tekshirish</button>`
+        : `<button class="btn btn-sm" onclick="startMission(${m.id},'${m.type}')">Bajarish</button>`;
+      return `<div class="list-item"><div class="item-info"><div class="item-title">${ico} ${escHtml(m.title)}</div><div class="item-sub" style="color:#fde047;font-weight:700;">+${m.reward_uc} UC</div></div><div id="mission-act-${m.id}">${act}</div></div>`;
+    }).join('');
+  } catch (err) { el.innerHTML = `<div class="card">${escHtml(err.message)}</div>`; }
+}
+window.startMission = async function(id, type) {
+  audioSys.onFirstGesture();
+  try {
+    const res = await api('/api/missions/start', 'POST', { mission_id: id });
+    if (tg && res.url.startsWith('https://t.me/')) tg.openTelegramLink(res.url);
+    else if (tg) tg.openLink(res.url); else window.open(res.url, '_blank');
+    const actEl = document.getElementById('mission-act-' + id);
+    if (res.wait_seconds > 0) {
+      let left = res.wait_seconds;
+      actEl.innerHTML = `<button class="btn btn-outline btn-sm" disabled>${left}s...</button>`;
+      clearInterval(state.missionTimers[id]);
+      state.missionTimers[id] = setInterval(() => {
+        left--;
+        if (left <= 0) { clearInterval(state.missionTimers[id]); actEl.innerHTML = `<button class="btn btn-green btn-sm" onclick="claimMission(${id},'${type}')">Tekshirish</button>`; }
+        else actEl.innerHTML = `<button class="btn btn-outline btn-sm" disabled>${left}s...</button>`;
+      }, 1000);
+    } else actEl.innerHTML = `<button class="btn btn-green btn-sm" onclick="claimMission(${id},'${type}')">Tekshirish</button>`;
+  } catch (err) { showToast(err.message); }
+};
+window.claimMission = async function(id) {
+  try {
+    const res = await api('/api/missions/claim', 'POST', { mission_id: id });
+    state.user.balance_uc = res.balance_uc; renderUserUI(); audioSys.playWin();
+    showToast(`🎉 +${res.reward_uc} UC qo'shildi!`); loadMissions();
+  } catch (err) { showToast(err.message); }
+};
+
+async function loadReferrals() {
+  try {
+    const res = await api('/api/referrals');
+    document.getElementById('refRuleText').textContent = `Har bir faol do'st (${res.referral_min_taps}+ tap) uchun +${res.referral_reward_uc} UC beriladi!`;
+    document.getElementById('refTotalCount').textContent = res.total_referrals;
+    document.getElementById('refActiveCount').textContent = res.active_referrals;
+    document.getElementById('refLinkInput').value = res.ref_link;
+    const fl = document.getElementById('friendsList');
+    fl.innerHTML = res.friends.length ? res.friends.map(f => `
+      <div class="list-item">
+        <div class="item-info"><div class="item-title">${escHtml(f.name)}</div><div class="item-sub">${f.total_taps} / ${res.referral_min_taps} tap</div></div>
+        <div>${f.active ? '<span class="pill-ok">Faol ✅</span>' : '<span class="pill-wait">Kutilmoqda ⏳</span>'}</div>
+      </div>`).join('') : '<div style="font-size:13px;color:var(--muted);text-align:center;">Hali hech kimni taklif qilmadingiz</div>';
+  } catch (err) { showToast(err.message); }
+}
+document.getElementById('btnCopyRef').onclick = async () => {
+  const link = document.getElementById('refLinkInput').value;
+  try { await navigator.clipboard.writeText(link); } catch { document.getElementById('refLinkInput').select(); document.execCommand('copy'); }
+  showToast('Havola nusxalandi!');
+};
+document.getElementById('btnShareRef').onclick = () => {
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(document.getElementById('refLinkInput').value)}&text=${encodeURIComponent("🎮 PUBG UC yig'ish o'yiniga qo'shil va bepul UC ol!")}`;
+  if (tg) tg.openTelegramLink(shareUrl); else window.open(shareUrl, '_blank');
+};
+
+async function loadShop() {
+  const grid = document.getElementById('shopGrid');
+  try {
+    const res = await api('/api/shop');
+    grid.innerHTML = res.products.length ? res.products.map(p => `
+      <div class="shop-card">
+        <div><div style="font-size:26px;">💎</div><div class="shop-uc">${p.uc_amount} UC</div><div class="shop-price">${Number(p.price_uzs).toLocaleString('ru-RU')} so'm</div></div>
+        <button class="btn btn-gold btn-sm" style="width:100%;" onclick='openBuyModal(${JSON.stringify(p)})'>Sotib olish</button>
+      </div>`).join('') : '<div class="card" style="grid-column:span 2;text-align:center;">Mahsulotlar yo\'q</div>';
+  } catch (err) { showToast(err.message); }
+}
+window.openBuyModal = function(prod) {
+  state.selectedProduct = prod;
+  document.getElementById('shopModalTitle').textContent = `${prod.uc_amount} UC sotib olish`;
+  document.getElementById('shopModalPrice').textContent = `Narxi: ${Number(prod.price_uzs).toLocaleString('ru-RU')} so'm`;
+  openModal('shopModal');
+};
+document.getElementById('btnConfirmBuy').onclick = async () => {
+  if (!state.selectedProduct) return;
+  const pubgId = document.getElementById('shopPubgId').value.trim();
+  if (!/^\d{6,15}$/.test(pubgId)) return showToast('PUBG ID 6-15 xonali raqam bo\'lishi kerak!');
+  try {
+    const res = await api('/api/shop/order', 'POST', { product_id: state.selectedProduct.id, pubg_id: pubgId });
+    closeModal('shopModal');
+    showToast(`Buyurtma #${res.order_id} yaratildi! Admin lichkasi ochilmoqda...`);
+    const dmUrl = `https://t.me/${res.admin_username}?text=${encodeURIComponent(res.message_text)}`;
+    if (tg) tg.openTelegramLink(dmUrl); else window.open(dmUrl, '_blank');
+  } catch (err) { showToast(err.message); }
+};
+
+async function loadWithdraw() {
+  try {
+    const res = await api('/api/withdraw');
+    const hist = document.getElementById('withdrawHistory');
+    hist.innerHTML = res.history.length ? res.history.map(w => {
+      const badge = w.status === 'approved' ? '<span class="pill-ok">Tasdiqlandi ✅</span>' : w.status === 'rejected' ? '<span class="pill-bad">Rad etildi ❌</span>' : '<span class="pill-wait">Kutilmoqda ⏳</span>';
+      const note = w.admin_note ? `<div class="item-sub" style="color:#fca5a5;">Izoh: ${escHtml(w.admin_note)}</div>` : '';
+      return `<div class="list-item"><div class="item-info"><div class="item-title">${w.amount_uc} UC → ID: ${escHtml(w.pubg_id)}</div><div class="item-sub">${new Date(w.created_at * 1000).toLocaleString('uz-UZ')}</div>${note}</div><div>${badge}</div></div>`;
+    }).join('') : '<div style="font-size:13px;color:var(--muted);text-align:center;">Hali so\'rovlar yo\'q</div>';
+  } catch (err) { showToast(err.message); }
+}
+document.getElementById('btnWithdraw').onclick = async () => {
+  const pubgId = document.getElementById('wPubgId').value.trim(), amountUc = parseFloat(document.getElementById('wAmount').value);
+  if (!/^\d{6,15}$/.test(pubgId)) return showToast('PUBG ID 6-15 xonali raqam bo\'lishi kerak!');
+  if (!amountUc || amountUc <= 0) return showToast('UC miqdorini kiriting!');
+  try {
+    const res = await api('/api/withdraw', 'POST', { pubg_id: pubgId, amount_uc: amountUc });
+    state.user.balance_uc = res.balance_uc; renderUserUI(); showToast(res.message); loadWithdraw();
+  } catch (err) { showToast(err.message); }
+};
+
+document.getElementById('btnWatchAd').onclick = async () => {
+  try {
+    const res = await api('/api/ad-reward', 'POST', {});
+    state.user.energy = res.energy; state.user.max_energy = res.max_energy; renderUserUI();
+    showToast(`⚡ +${res.added} energiya qo'shildi!`);
+  } catch (err) { showToast(err.message); }
+};
+
+function checkSubOverlay(subscribed) {
+  if (!subscribed && state.config && state.config.has_mandatory_channel) {
+    document.getElementById('subModalDesc').textContent = `O'yinni davom ettirish uchun "${state.config.mandatory_channel_title}" kanaliga obuna bo'ling!`;
+    const linkBtn = document.getElementById('btnSubLink');
+    linkBtn.href = state.config.mandatory_channel_url || 'https://t.me/';
+    linkBtn.onclick = (e) => { if (tg && linkBtn.href.startsWith('https://t.me/')) { e.preventDefault(); tg.openTelegramLink(linkBtn.href); } };
+    openModal('subModal');
+  } else closeModal('subModal');
+}
+document.getElementById('btnSubCheck').onclick = async () => {
+  try {
+    const res = await api('/api/check-subscription', 'POST', {});
+    if (res.subscribed) { closeModal('subModal'); showToast('Obuna tasdiqlandi! ✅'); }
+    else showToast('Hali obuna bo\'lmadingiz!');
+  } catch (err) { showToast(err.message); }
+};
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.onclick = () => {
+    audioSys.onFirstGesture();
+    const tab = btn.dataset.tab;
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    document.getElementById('tab-' + tab).classList.add('active');
+    if (tab === 'missions') loadMissions();
+    else if (tab === 'friends') loadReferrals();
+    else if (tab === 'shop') loadShop();
+    else if (tab === 'withdraw') loadWithdraw();
+  };
+});
+
+document.getElementById('btnSound').onclick = () => {
+  audioSys.onFirstGesture(); state.soundOn = !state.soundOn;
+  localStorage.setItem('pubg_sound', state.soundOn ? '1' : '0');
+  document.getElementById('btnSound').textContent = state.soundOn ? '🔊' : '🔇';
+  showToast(state.soundOn ? 'Ovoz yoqildi' : 'Ovoz o\'chirildi');
+};
+document.getElementById('btnLite').onclick = () => {
+  state.liteMode = !state.liteMode; localStorage.setItem('pubg_lite', state.liteMode ? '1' : '0');
+  document.body.classList.toggle('lite-mode', state.liteMode);
+  document.getElementById('btnLite').classList.toggle('active', state.liteMode);
+  fx.spawn(); showToast(state.liteMode ? 'Yengil rejim yoqildi ⚡' : 'To\'liq grafika yoqildi');
+};
+document.getElementById('btnTerms').onclick = () => openModal('termsModal');
+
+async function initApp() {
+  document.getElementById('btnSound').textContent = state.soundOn ? '🔊' : '🔇';
+  document.body.classList.toggle('lite-mode', state.liteMode);
+  document.getElementById('btnLite').classList.toggle('active', state.liteMode);
+  fx.init();
+  try {
+    const res = await api('/api/auth', 'POST', { initData: tg ? tg.initData : '' });
+    state.token = res.token; state.user = res.user; state.config = res.config;
+    applyTheme(res.config.theme); drawWheel(res.config.wheel_segments);
+    renderUserUI(); updateWheelCooldown(); checkSubOverlay(res.subscribed);
+    setInterval(updateWheelCooldown, 1000);
+    setInterval(async () => {
+      if (document.visibilityState !== 'visible' || !state.token) return;
+      try {
+        const st = await api('/api/state');
+        if (state.pendingTaps === 0) { state.user = st.user; renderUserUI(); }
+        if (st.config.theme !== state.config.theme) applyTheme(st.config.theme);
+        state.config = st.config; checkSubOverlay(st.subscribed);
+      } catch {}
+    }, 15000);
+  } catch (err) { showToast(err.message); }
+}
+initApp();
+</script>
+</body>
+</html>"""
+
+
+ADMIN_HTML = r"""<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PUBG UC — Yashirin Admin Panel</title>
+<style>
+  :root { --bg: #0b1120; --card: #111827; --border: #1f2937; --accent: #38bdf8; --gold: #facc15; --green: #22c55e; --red: #ef4444; --text: #f8fafc; --muted: #94a3b8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  .container { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .stat-card { background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+  .stat-val { font-size: 22px; font-weight: 800; color: var(--gold); margin-top: 4px; }
+  .stat-lbl { font-size: 12px; color: var(--muted); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .tab-btn { border: 1px solid var(--border); background: var(--card); color: var(--muted); padding: 9px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 13px; }
+  .tab-btn.active { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+  .pane { display: none; }
+  .pane.active { display: block; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; font-weight: 600; }
+  input, select, textarea { width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 13px; }
+  .btn { border: none; border-radius: 9px; padding: 9px 14px; font-size: 13px; font-weight: 700; cursor: pointer; background: var(--accent); color: #0f172a; }
+  .btn-gold { background: var(--gold); color: #111827; }
+  .btn-green { background: var(--green); color: #fff; }
+  .btn-red { background: var(--red); color: #fff; }
+  .btn-gray { background: #334155; color: #fff; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; }
+  .theme-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .theme-opt { padding: 12px 8px; border-radius: 10px; border: 2px solid var(--border); background: #0f172a; color: #fff; cursor: pointer; text-align: center; font-weight: 700; }
+  .theme-opt.active { border-color: var(--gold); background: rgba(250,204,21,0.12); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-size: 12px; }
+  .table-wrap { overflow-x: auto; }
+  .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+  .login-box { width: 100%; max-width: 360px; }
+  .toast { position: fixed; top: 16px; right: 16px; z-index: 999; background: #1e293b; border: 1px solid var(--accent); color: #fff; padding: 10px 16px; border-radius: 10px; display: none; font-size: 13px; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<div class="toast" id="toast"></div>
+
+<div class="login-wrap" id="loginView">
+  <div class="card login-box">
+    <h2 style="margin:0 0 6px;">🔐 Admin Kirish</h2>
+    <p style="margin:0 0 12px;font-size:12px;color:var(--muted);">5 marta noto'g'ri parol kiritilsa, IP 15 daqiqaga bloklanadi.</p>
+    <label>Admin paroli:</label>
+    <input type="password" id="loginPassword" placeholder="Parolni kiriting">
+    <button class="btn btn-gold" id="btnLogin" style="width:100%;margin-top:12px;">Kirish</button>
+    <div id="loginErr" style="color:#f87171;font-size:12px;margin-top:8px;"></div>
+  </div>
+</div>
+
+<div class="container" id="appView" style="display:none;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+    <h2 style="margin:0;">🛡️ PUBG UC — Admin Panel</h2>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-gray btn-sm" id="btnBackup">💾 Baza nusxasi</button>
+      <button class="btn btn-red btn-sm" id="btnLogout">Chiqish</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-pane="overview">📊 Statistika & Sozlamalar</button>
+    <button class="tab-btn" data-pane="withdrawals">💸 Yechishlar</button>
+    <button class="tab-btn" data-pane="missions">🎯 Missiyalar</button>
+    <button class="tab-btn" data-pane="shop">🛒 Do'kon</button>
+    <button class="tab-btn" data-pane="orders">📦 Buyurtmalar</button>
+    <button class="tab-btn" data-pane="users">👥 Foydalanuvchilar</button>
+    <button class="tab-btn" data-pane="broadcast">📢 Ommaviy xabar</button>
+  </div>
+
+  <div class="pane active" id="pane-overview">
+    <div class="grid-4" id="statsGrid"></div>
+    <div class="card" style="margin-top:14px;">
+      <h3 style="margin:0 0 8px;">🎨 4 ta Fasl Foni (Mini Appda darhol o'zgaradi)</h3>
+      <div class="theme-grid">
+        <button class="theme-opt" data-theme="winter" onclick="setTheme('winter')">❄️ Qish</button>
+        <button class="theme-opt" data-theme="spring" onclick="setTheme('spring')">🌸 Bahor</button>
+        <button class="theme-opt" data-theme="summer" onclick="setTheme('summer')">☀️ Yoz</button>
+        <button class="theme-opt" data-theme="autumn" onclick="setTheme('autumn')">🍂 Kuz</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3 style="margin:0 0 8px;">⚙️ O'yin, Iqtisodiyot va Kanal sozlamalari</h3>
+      <div class="grid-2">
+        <div>
+          <label>Har tap mukofoti (x100, masalan 2 = 0.02 UC):</label><input type="number" id="s_tap_uc_x100">
+          <label>Maksimal energiya:</label><input type="number" id="s_max_energy">
+          <label>Kunlik tap limiti:</label><input type="number" id="s_daily_tap_limit">
+          <label>Referal mukofoti (x100, masalan 1000 = 10 UC):</label><input type="number" id="s_referral_reward_x100">
+          <label>Referal faol bo'lishi uchun minimal tap:</label><input type="number" id="s_referral_min_taps">
+        </div>
+        <div>
+          <label>Minimal yechish UC (x100, masalan 32500 = 325 UC):</label><input type="number" id="s_min_withdraw_uc_x100">
+          <label>Minimal faol do'stlar soni:</label><input type="number" id="s_min_withdraw_refs">
+          <label>Qo'shimcha admin username (@ siz, do'kon uchun):</label><input type="text" id="s_shop_admin_username">
+          <label>Majburiy kanal ID yoki @username (bo'sh = o'chiq):</label><input type="text" id="s_mandatory_channel_id" placeholder="@kanal_yoki_-100...">
+          <label>Majburiy kanal havolasi (https://t.me/...):</label><input type="text" id="s_mandatory_channel_url">
+          <label>Majburiy kanal nomi:</label><input type="text" id="s_mandatory_channel_title">
+          <label>Adsgram/Monetag Block ID (ixtiyoriy):</label><input type="text" id="s_adsgram_block_id">
+          <label>Reklama energiya mukofoti:</label><input type="number" id="s_ad_energy_reward">
+        </div>
+      </div>
+      <button class="btn btn-gold" id="btnSaveSettings" style="margin-top:12px;">💾 Sozlamalarni saqlash</button>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-withdrawals">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h3 style="margin:0;">💸 UC Yechish so'rovlari</h3>
+        <select id="wFilter" style="width:auto;" onchange="loadWithdrawals()">
+          <option value="pending">Kutilmoqda</option><option value="approved">Tasdiqlangan</option><option value="rejected">Rad etilgan</option><option value="all">Barchasi</option>
+        </select>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>ID</th><th>Foydalanuvchi</th><th>PUBG ID</th><th>UC</th><th>Faol ref</th><th>Holat</th><th>Amal</th></tr></thead><tbody id="wTableBody"></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-missions">
+    <div class="card">
+      <h3 style="margin:0 0 8px;">➕ Missiya qo'shish / tahrirlash</h3>
+      <input type="hidden" id="m_edit_id">
+      <div class="grid-2">
+        <div>
+          <label>Sarlavha:</label><input type="text" id="m_title" placeholder="Masalan: Asosiy kanalga obuna">
+          <label>Mukofot (UC):</label><input type="number" step="0.01" id="m_reward" placeholder="5">
+          <label>Havola (https://...):</label><input type="text" id="m_url" placeholder="https://t.me/...">
+        </div>
+        <div>
+          <label>Missiya turi:</label>
+          <select id="m_type">
+            <option value="tg_public">Ochiq Telegram kanal</option><option value="tg_private">Yopiq Telegram kanal</option>
+            <option value="instagram">Instagram (15s kutish)</option><option value="youtube">YouTube (15s kutish)</option>
+          </select>
+          <label>Telegram kanal ID / @username (faqat TG uchun):</label><input type="text" id="m_chat_id" placeholder="@kanal yoki -1001234567890">
+          <label>Holati:</label><select id="m_active"><option value="1">Faol</option><option value="0">Yashirilgan</option></select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;"><button class="btn btn-gold" id="btnSaveMission">Saqlash</button><button class="btn btn-gray" onclick="resetMissionForm()">Tozalash</button></div>
+    </div>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>ID</th><th>Sarlavha</th><th>Tur</th><th>UC</th><th>Holat</th><th>Amal</th></tr></thead><tbody id="mTableBody"></tbody></table></div></div>
+  </div>
+
+  <div class="pane" id="pane-shop">
+    <div class="card">
+      <h3 style="margin:0 0 8px;">🛒 Do'kon mahsuloti qo'shish / tahrirlash</h3>
+      <input type="hidden" id="p_edit_id">
+      <div class="grid-4">
+        <div><label>Nomi:</label><input type="text" id="p_title" placeholder="325 UC"></div>
+        <div><label>UC miqdori:</label><input type="number" id="p_uc" placeholder="325"></div>
+        <div><label>Narx (so'mda):</label><input type="number" id="p_price" placeholder="65000"></div>
+        <div><label>Tartib & Holat:</label><div style="display:flex;gap:6px;"><input type="number" id="p_sort" value="0" style="width:70px;"><select id="p_active"><option value="1">Ko'rinadi</option><option value="0">Yashirin</option></select></div></div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;"><button class="btn btn-gold" id="btnSaveProduct">Saqlash</button><button class="btn btn-gray" onclick="resetProductForm()">Tozalash</button></div>
+    </div>
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>ID</th><th>Nomi</th><th>UC</th><th>Narx (so'm)</th><th>Holat</th><th>Amal</th></tr></thead><tbody id="pTableBody"></tbody></table></div></div>
+  </div>
+
+  <div class="pane" id="pane-orders">
+    <div class="card"><h3 style="margin:0 0 8px;">📦 Do'kon buyurtmalari</h3><div class="table-wrap"><table><thead><tr><th>ID</th><th>Foydalanuvchi</th><th>PUBG ID</th><th>UC</th><th>Narx</th><th>Holat</th><th>Amal</th></tr></thead><tbody id="oTableBody"></tbody></table></div></div>
+  </div>
+
+  <div class="pane" id="pane-users">
+    <div class="card">
+      <div style="display:flex;gap:8px;margin-bottom:10px;"><input type="text" id="userSearch" placeholder="ID, @username yoki ism..."><button class="btn" onclick="loadUsers()">Qidirish</button></div>
+      <div class="table-wrap"><table><thead><tr><th>ID</th><th>Ism / Username</th><th>Balans</th><th>Tap</th><th>Faol ref</th><th>Shubha</th><th>Amal</th></tr></thead><tbody id="uTableBody"></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-broadcast">
+    <div class="card">
+      <h3 style="margin:0 0 8px;">📢 Barcha foydalanuvchilarga xabar yuborish</h3>
+      <label>Xabar matni (HTML: &lt;b&gt;, &lt;i&gt;, &lt;code&gt;):</label>
+      <textarea id="bcText" rows="5" placeholder="Salom! Yangi aksiya boshlandi..."></textarea>
+      <button class="btn btn-gold" id="btnBroadcast" style="margin-top:10px;">🚀 Yuborishni boshlash</button>
+      <div id="bcStatus" style="margin-top:10px;font-size:13px;color:var(--muted);"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const API_BASE = window.location.pathname.replace(/\/+$/, '');
+let adminToken = sessionStorage.getItem('adm_token') || '';
+
+function showToast(msg) { const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('show'); setTimeout(() => el.classList.remove('show'), 2800); }
+function esc(s) { return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+async function api(path, method = 'GET', body = null) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (adminToken) headers['Authorization'] = 'Bearer ' + adminToken;
+  const opts = { method, headers };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const res = await fetch(API_BASE + path, opts);
+  const data = await res.json().catch(() => ({ ok: false, error: 'Server xatosi' }));
+  if (res.status === 401 && path !== '/api/login') { logout(); throw new Error('Sessiya tugadi, qayta kiring'); }
+  if (!res.ok || !data.ok) throw new Error(data.error || 'Xatolik');
+  return data;
+}
+function logout() { adminToken = ''; sessionStorage.removeItem('adm_token'); document.getElementById('appView').style.display = 'none'; document.getElementById('loginView').style.display = 'grid'; }
+document.getElementById('btnLogout').onclick = logout;
+
+async function doLogin() {
+  const pw = document.getElementById('loginPassword').value;
+  document.getElementById('loginErr').textContent = '';
+  try {
+    const res = await api('/api/login', 'POST', { password: pw });
+    adminToken = res.token; sessionStorage.setItem('adm_token', adminToken);
+    document.getElementById('loginPassword').value = ''; showApp();
+  } catch (err) { document.getElementById('loginErr').textContent = err.message; }
+}
+document.getElementById('btnLogin').onclick = doLogin;
+document.getElementById('loginPassword').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+
+function showApp() { document.getElementById('loginView').style.display = 'none'; document.getElementById('appView').style.display = 'block'; loadDashboard(); }
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active')); btn.classList.add('active');
+    document.querySelectorAll('.pane').forEach(p => p.classList.remove('active')); document.getElementById('pane-' + btn.dataset.pane).classList.add('active');
+    const p = btn.dataset.pane;
+    if (p === 'overview') loadDashboard(); if (p === 'withdrawals') loadWithdrawals();
+    if (p === 'missions') loadMissions(); if (p === 'shop') loadShop();
+    if (p === 'orders') loadOrders(); if (p === 'users') loadUsers();
+  };
+});
+
+async function loadDashboard() {
+  const res = await api('/api/dashboard'), st = res.stats;
+  document.getElementById('statsGrid').innerHTML = `
+    <div class="stat-card"><div class="stat-lbl">Jami foydalanuvchi</div><div class="stat-val">${st.total_users}</div></div>
+    <div class="stat-card"><div class="stat-lbl">Bugun faol</div><div class="stat-val">${st.active_today}</div></div>
+    <div class="stat-card"><div class="stat-lbl">Jami balanslar</div><div class="stat-val">${st.total_balance_uc} UC</div></div>
+    <div class="stat-card"><div class="stat-lbl">Kutilayotgan yechish</div><div class="stat-val">${st.pending_withdrawals}</div></div>
+    <div class="stat-card"><div class="stat-lbl">Tasdiqlangan UC</div><div class="stat-val">${st.approved_uc} UC</div></div>
+    <div class="stat-card"><div class="stat-lbl">Do'kon sotuvi</div><div class="stat-val">${Number(st.completed_sales_uzs).toLocaleString('ru-RU')} so'm</div></div>
+    <div class="stat-card"><div class="stat-lbl">Jami taplar</div><div class="stat-val">${st.total_taps}</div></div>
+    <div class="stat-card"><div class="stat-lbl">Bloklanganlar</div><div class="stat-val">${st.banned_users}</div></div>`;
+  const s = res.settings;
+  document.querySelectorAll('.theme-opt').forEach(b => b.classList.toggle('active', b.dataset.theme === s.theme));
+  for (const k of ['tap_uc_x100','max_energy','daily_tap_limit','referral_reward_x100','referral_min_taps','min_withdraw_uc_x100','min_withdraw_refs','shop_admin_username','mandatory_channel_id','mandatory_channel_url','mandatory_channel_title','adsgram_block_id','ad_energy_reward']) {
+    const inp = document.getElementById('s_' + k); if (inp) inp.value = s[k] || '';
+  }
+}
+
+window.setTheme = async function(theme) {
+  await api('/api/settings', 'POST', { theme });
+  document.querySelectorAll('.theme-opt').forEach(b => b.classList.toggle('active', b.dataset.theme === theme));
+  showToast('Fon yangilandi!');
+};
+document.getElementById('btnSaveSettings').onclick = async () => {
+  const payload = {};
+  for (const k of ['tap_uc_x100','max_energy','daily_tap_limit','referral_reward_x100','referral_min_taps','min_withdraw_uc_x100','min_withdraw_refs','shop_admin_username','mandatory_channel_id','mandatory_channel_url','mandatory_channel_title','adsgram_block_id','ad_energy_reward']) payload[k] = document.getElementById('s_' + k).value;
+  try { await api('/api/settings', 'POST', payload); showToast('Sozlamalar saqlandi ✅'); } catch (err) { showToast(err.message); }
+};
+document.getElementById('btnBackup').onclick = async () => {
+  try { const res = await api('/api/backup', 'POST', {}); showToast('Nusxa yaratildi: ' + res.filename); } catch (err) { showToast(err.message); }
+};
+
+async function loadWithdrawals() {
+  const res = await api('/api/withdrawals?status=' + document.getElementById('wFilter').value);
+  document.getElementById('wTableBody').innerHTML = res.withdrawals.map(w => `
+    <tr>
+      <td>#${w.id}</td><td>${esc(w.first_name)} (@${esc(w.username)})<br><small>${w.user_id}</small></td>
+      <td><code>${esc(w.pubg_id)}</code></td><td><b>${w.amount_uc} UC</b></td><td>${w.active_referrals}</td>
+      <td>${w.status}${w.admin_note ? '<br><small>' + esc(w.admin_note) + '</small>' : ''}</td>
+      <td>${w.status === 'pending' ? `<button class="btn btn-green btn-sm" onclick="approveW(${w.id})">Tasdiqlash</button> <button class="btn btn-red btn-sm" onclick="rejectW(${w.id})">Rad etish</button>` : '-'}</td>
+    </tr>`).join('');
+}
+window.approveW = async (id) => {
+  if (!confirm(`#${id} so'rovni tasdiqlaysizmi?`)) return;
+  try { await api(`/api/withdrawals/${id}/approve`, 'POST', {}); showToast('Tasdiqlandi ✅'); loadWithdrawals(); } catch (err) { showToast(err.message); }
+};
+window.rejectW = async (id) => {
+  const note = prompt('Rad etish sababi (UC qaytariladi):'); if (note === null) return;
+  try { await api(`/api/withdrawals/${id}/reject`, 'POST', { note }); showToast('Rad etildi'); loadWithdrawals(); } catch (err) { showToast(err.message); }
+};
+
+async function loadMissions() {
+  const res = await api('/api/missions'); window._missions = res.missions;
+  document.getElementById('mTableBody').innerHTML = res.missions.map(m => `
+    <tr><td>${m.id}</td><td>${esc(m.title)}<br><small>${esc(m.url)}</small></td><td>${m.type}</td><td>${m.reward_uc}</td><td>${m.is_active ? 'Faol' : 'Yashirin'}</td>
+    <td><button class="btn btn-sm" onclick="editMission(${m.id})">Tahrirlash</button> <button class="btn btn-red btn-sm" onclick="delMission(${m.id})">O'chirish</button></td></tr>`).join('');
+}
+window.editMission = (id) => {
+  const m = (window._missions || []).find(x => x.id === id); if (!m) return;
+  document.getElementById('m_edit_id').value = m.id; document.getElementById('m_title').value = m.title;
+  document.getElementById('m_reward').value = m.reward_uc; document.getElementById('m_url').value = m.url;
+  document.getElementById('m_type').value = m.type; document.getElementById('m_chat_id').value = m.tg_chat_id;
+  document.getElementById('m_active').value = m.is_active ? '1' : '0';
+};
+window.resetMissionForm = () => { ['m_edit_id','m_title','m_reward','m_url','m_chat_id'].forEach(id => document.getElementById(id).value = ''); };
+document.getElementById('btnSaveMission').onclick = async () => {
+  const id = document.getElementById('m_edit_id').value;
+  const body = { title: document.getElementById('m_title').value, reward_uc: parseFloat(document.getElementById('m_reward').value), url: document.getElementById('m_url').value, type: document.getElementById('m_type').value, tg_chat_id: document.getElementById('m_chat_id').value, is_active: document.getElementById('m_active').value === '1' };
+  try {
+    if (id) await api(`/api/missions/${id}`, 'PUT', body); else await api('/api/missions', 'POST', body);
+    showToast('Missiya saqlandi'); resetMissionForm(); loadMissions();
+  } catch (err) { showToast(err.message); }
+};
+window.delMission = async (id) => { if (!confirm('O\'chirasizmi?')) return; await api(`/api/missions/${id}`, 'DELETE'); loadMissions(); };
+
+async function loadShop() {
+  const res = await api('/api/shop'); window._products = res.products;
+  document.getElementById('pTableBody').innerHTML = res.products.map(p => `
+    <tr><td>${p.id}</td><td>${esc(p.title)}</td><td><b>${p.uc_amount} UC</b></td><td>${Number(p.price_uzs).toLocaleString('ru-RU')}</td><td>${p.is_active ? 'Ko\'rinadi' : 'Yashirin'}</td>
+    <td><button class="btn btn-sm" onclick="editProduct(${p.id})">Tahrirlash</button> <button class="btn btn-red btn-sm" onclick="delProduct(${p.id})">O'chirish</button></td></tr>`).join('');
+}
+window.editProduct = (id) => {
+  const p = (window._products || []).find(x => x.id === id); if (!p) return;
+  document.getElementById('p_edit_id').value = p.id; document.getElementById('p_title').value = p.title;
+  document.getElementById('p_uc').value = p.uc_amount; document.getElementById('p_price').value = p.price_uzs;
+  document.getElementById('p_sort').value = p.sort_order; document.getElementById('p_active').value = p.is_active ? '1' : '0';
+};
+window.resetProductForm = () => { ['p_edit_id','p_title','p_uc','p_price'].forEach(id => document.getElementById(id).value = ''); document.getElementById('p_sort').value = '0'; };
+document.getElementById('btnSaveProduct').onclick = async () => {
+  const id = document.getElementById('p_edit_id').value;
+  const body = { title: document.getElementById('p_title').value, uc_amount: parseInt(document.getElementById('p_uc').value, 10), price_uzs: parseInt(document.getElementById('p_price').value, 10), sort_order: parseInt(document.getElementById('p_sort').value || '0', 10), is_active: document.getElementById('p_active').value === '1' };
+  try {
+    if (id) await api(`/api/shop/${id}`, 'PUT', body); else await api('/api/shop', 'POST', body);
+    showToast('Mahsulot saqlandi ✅'); resetProductForm(); loadShop();
+  } catch (err) { showToast(err.message); }
+};
+window.delProduct = async (id) => { if (!confirm('O\'chirasizmi?')) return; await api(`/api/shop/${id}`, 'DELETE'); loadShop(); };
+
+async function loadOrders() {
+  const res = await api('/api/orders');
+  document.getElementById('oTableBody').innerHTML = res.orders.map(o => `
+    <tr><td>#${o.id}</td><td>${esc(o.first_name)} (@${esc(o.username)})<br><small>${o.user_id}</small></td><td><code>${esc(o.pubg_id)}</code></td><td><b>${o.uc_amount} UC</b></td><td>${Number(o.price_uzs).toLocaleString('ru-RU')}</td><td>${o.status}</td>
+    <td><button class="btn btn-green btn-sm" onclick="setOrderStatus(${o.id},'completed')">Bajarildi</button> <button class="btn btn-red btn-sm" onclick="setOrderStatus(${o.id},'cancelled')">Bekor</button></td></tr>`).join('');
+}
+window.setOrderStatus = async (id, status) => { await api(`/api/orders/${id}/status`, 'POST', { status }); showToast('Yangilandi'); loadOrders(); };
+
+async function loadUsers() {
+  const res = await api('/api/users?q=' + encodeURIComponent(document.getElementById('userSearch').value.trim()));
+  document.getElementById('uTableBody').innerHTML = res.users.map(u => `
+    <tr><td><code>${u.user_id}</code></td><td>${esc(u.first_name)}<br><small>@${esc(u.username)}</small></td><td><b>${u.balance_uc} UC</b></td><td>${u.total_taps}</td><td>${u.active_referrals} / ${u.total_referrals}</td><td>${u.suspicious_score}</td>
+    <td><button class="btn btn-gold btn-sm" onclick="giveUc(${u.user_id})">+/- UC</button> <button class="btn ${u.is_banned ? 'btn-green' : 'btn-red'} btn-sm" onclick="toggleBan(${u.user_id}, ${!u.is_banned})">${u.is_banned ? 'Ochish' : 'Bloklash'}</button></td></tr>`).join('');
+}
+window.giveUc = async (uid) => {
+  const val = prompt('Qo\'shiladigan (yoki manfiy) UC miqdori:'); if (val === null) return;
+  const amount = parseFloat(val); if (!amount) return;
+  const reason = prompt('Izoh:', 'Admin bonus') || 'Admin bonus';
+  try { await api(`/api/users/${uid}/uc`, 'POST', { amount_uc: amount, reason }); showToast('Balans yangilandi ✅'); loadUsers(); } catch (err) { showToast(err.message); }
+};
+window.toggleBan = async (uid, ban) => {
+  const reason = ban ? (prompt('Bloklash sababi:', 'Qoidabuzarlik') || 'Qoidabuzarlik') : '';
+  await api(`/api/users/${uid}/ban`, 'POST', { is_banned: ban, ban_reason: reason }); showToast(ban ? 'Bloklandi' : 'Ochildi'); loadUsers();
+};
+
+let bcPoll = null;
+document.getElementById('btnBroadcast').onclick = async () => {
+  const text = document.getElementById('bcText').value.trim();
+  if (!text) return showToast('Xabar matnini kiriting');
+  if (!confirm('Barcha foydalanuvchilarga yuborilsinmi?')) return;
+  try {
+    await api('/api/broadcast', 'POST', { text }); showToast('Yuborish boshlandi');
+    clearInterval(bcPoll);
+    bcPoll = setInterval(async () => {
+      const st = await api('/api/broadcast/status'), b = st.state;
+      document.getElementById('bcStatus').textContent = `Holat: ${b.running ? 'Yuborilmoqda...' : 'Tugadi ✅'} | Jami: ${b.total} | Yuborildi: ${b.sent} | Xato: ${b.failed}`;
+      if (!b.running) clearInterval(bcPoll);
+    }, 1500);
+  } catch (err) { showToast(err.message); }
+};
+if (adminToken) showApp();
+</script>
+</body>
+</html>"""
+
+
+# ==============================================================================
+# 6. AIOHTTP SERVER VA BARCHA API ENDPOINTLAR
+# ==============================================================================
+
+def json_err(message: str, status: int = 400) -> web.Response:
+    return web.json_response({"ok": False, "error": message}, status=status)
+
+
+def json_ok(data: dict | None = None) -> web.Response:
+    payload = {"ok": True}
+    if data:
+        payload.update(data)
+    return web.json_response(payload)
+
+
+def get_client_ip(request: web.Request) -> str:
+    if request.remote in ("127.0.0.1", "::1"):
+        xff = request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()
+    return request.remote or "unknown"
+
+
+async def read_json_body(request: web.Request, max_bytes: int = 32768) -> dict | None:
+    if request.content_length and request.content_length > max_bytes:
+        return None
+    try:
+        raw = await request.content.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def serialize_user_state(user: dict, settings: dict) -> dict:
+    now = time.time()
+    last_spin = float(user["last_spin_at"] or 0)
+    return {
+        "user_id": int(user["user_id"]),
+        "username": user["username"],
+        "first_name": user["first_name"],
+        "balance_uc": round(int(user["balance_x100"]) / 100, 2),
+        "total_taps": int(user["total_taps"]),
+        "daily_taps": int(user["daily_taps"]),
+        "daily_tap_limit": int(settings["daily_tap_limit"]),
+        "energy": int(user["energy"]),
+        "max_energy": int(settings["max_energy"]),
+        "active_referrals": int(user["active_referrals"]),
+        "total_referrals": int(user["total_referrals"]),
+        "next_spin_at": last_spin + 86400 if last_spin > 0 else 0,
+        "can_spin": (last_spin == 0 or (now - last_spin) >= 86400),
+    }
+
+
+def serialize_public_config(settings: dict, bot_username: str) -> dict:
+    return {
+        "theme": settings["theme"],
+        "tap_uc": round(int(settings["tap_uc_x100"]) / 100, 2),
+        "referral_reward_uc": round(int(settings["referral_reward_x100"]) / 100, 2),
+        "referral_min_taps": int(settings["referral_min_taps"]),
+        "min_withdraw_uc": round(int(settings["min_withdraw_uc_x100"]) / 100, 2),
+        "min_withdraw_refs": int(settings["min_withdraw_refs"]),
+        "shop_admin_username": settings["shop_admin_username"].lstrip("@"),
+        "mandatory_channel_url": settings["mandatory_channel_url"],
+        "mandatory_channel_title": settings["mandatory_channel_title"],
+        "has_mandatory_channel": bool(settings["mandatory_channel_id"]),
+        "adsgram_block_id": settings["adsgram_block_id"],
+        "ad_energy_reward": int(settings["ad_energy_reward"]),
+        "bot_username": bot_username,
+        "mini_app_short_name": MINI_APP_SHORT_NAME,
+        "wheel_segments": [s["uc"] for s in WHEEL_SEGMENTS],
+    }
+
+
+async def require_user(request: web.Request) -> tuple[dict, Database, BotService] | None:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    payload = verify_signed_token(auth[7:].strip(), SESSION_SECRET, "user")
+    if not payload:
+        return None
+    uid = int(payload["uid"])
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+    user = await db.fetchone("SELECT * FROM users WHERE user_id = ?", (uid,))
+    return (dict(user), db, bot_svc) if user else None
+
+
+def require_admin(request: web.Request) -> bool:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    return verify_signed_token(auth[7:].strip(), SESSION_SECRET, "admin") is not None
+
+
+async def serve_index(request: web.Request) -> web.Response:
+    return web.Response(
+        text=INDEX_HTML,
+        content_type="text/html",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def serve_admin(request: web.Request) -> web.Response:
+    return web.Response(
+        text=ADMIN_HTML,
+        content_type="text/html",
+        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok"})
+
+
+async def api_auth(request: web.Request) -> web.Response:
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+
+    init_data = body.get("initData", "")
+    parsed = verify_telegram_init_data(init_data, BOT_TOKEN)
+
+    if not parsed:
+        # Faqat lokal testda (127.0.0.1 va HTTPS yo'q paytda) yoki DEV_MODE=true da ruxsat
+        is_local_test = (
+            not WEBAPP_URL.startswith("https://")
+            and request.remote in ("127.0.0.1", "::1")
+        )
+        if DEV_MODE or is_local_test:
+            fallback_uid = ADMIN_TELEGRAM_IDS[0] if ADMIN_TELEGRAM_IDS else 999999999
+            parsed = {
+                "user": {"id": fallback_uid, "username": "test_admin", "first_name": "Lokal Test"},
+                "start_param": "",
+            }
+        else:
+            return json_err("Telegram autentifikatsiyasi xato (initData yaroqsiz)", 401)
+
+    tg_user = parsed["user"]
+    uid = int(tg_user["id"])
+    username = clean_text(tg_user.get("username", ""), 64)
+    first_name = clean_text(tg_user.get("first_name", "Foydalanuvchi"), 64) or "Foydalanuvchi"
+
+    referrer_id = None
+    start_param = str(parsed.get("start_param") or "")
+    if start_param.startswith("r") and start_param[1:].isdigit():
+        referrer_id = int(start_param[1:])
+
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+
+    user = await db.upsert_user(uid, username, first_name, referrer_id=referrer_id)
+    if user["is_banned"]:
+        return json_err(f"Akkaunt bloklangan: {user['ban_reason'] or 'Qoidabuzarlik'}", 403)
+
+    settings = await db.get_settings()
+    subscribed = await bot_svc.is_subscribed(settings["mandatory_channel_id"], uid)
+    token = create_signed_token({"uid": uid, "role": "user", "exp": int(time.time()) + 43200}, SESSION_SECRET)
+    return json_ok(
+        {
+            "token": token,
+            "user": serialize_user_state(user, settings),
+            "config": serialize_public_config(settings, bot_svc.bot_username),
+            "subscribed": subscribed,
+        }
+    )
+
+
+async def api_state(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    if user["is_banned"]:
+        return json_err(f"Akkaunt bloklangan: {user['ban_reason']}", 403)
+    user = await db.upsert_user(int(user["user_id"]), user["username"], user["first_name"])
+    settings = await db.get_settings()
+    subscribed = await bot_svc.is_subscribed(settings["mandatory_channel_id"], int(user["user_id"]))
+    return json_ok(
+        {
+            "user": serialize_user_state(user, settings),
+            "config": serialize_public_config(settings, bot_svc.bot_username),
+            "subscribed": subscribed,
+        }
+    )
+
+
+async def api_check_subscription(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    settings = await db.get_settings()
+    ok = await bot_svc.is_subscribed(settings["mandatory_channel_id"], int(user["user_id"]), force=True)
+    return json_ok({"subscribed": ok})
+
+
+async def api_tap(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    try:
+        count = int(body.get("count", 1))
+    except (TypeError, ValueError):
+        return json_err("Son kiritilishi kerak", 400)
+
+    settings = await db.get_settings()
+    if settings["mandatory_channel_id"]:
+        if not await bot_svc.is_subscribed(settings["mandatory_channel_id"], int(user["user_id"])):
+            return json_err("Avval asosiy kanalga obuna bo'ling!", 403)
+
+    try:
+        res = await db.process_taps(int(user["user_id"]), count)
+    except PermissionError as exc:
+        return json_err(str(exc), 403)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+    if res.get("referral_activated_for"):
+        ref_uid = res["referral_activated_for"]
+        rew = res["referral_reward_uc"]
+        asyncio.create_task(
+            bot_svc.notify_user(
+                ref_uid,
+                f"🎉 <b>Tabriklaymiz!</b> Taklif qilgan do'stingiz faollashdi.\nHisobingizga <b>+{rew} UC</b> qo'shildi!",
+            )
+        )
+    return json_ok(res)
+
+
+async def api_spin(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    settings = await db.get_settings()
+    if settings["mandatory_channel_id"]:
+        if not await bot_svc.is_subscribed(settings["mandatory_channel_id"], int(user["user_id"])):
+            return json_err("Avval asosiy kanalga obuna bo'ling!", 403)
+    try:
+        return json_ok(await db.spin_wheel(int(user["user_id"])))
+    except PermissionError as exc:
+        return json_err(str(exc), 403)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("COOLDOWN:"):
+            rem = int(msg.split(":")[1])
+            return json_err(f"Keyingi aylantirishgacha {rem // 3600} soat {(rem % 3600) // 60} daqiqa qoldi", 400)
+        return json_err(msg, 400)
+
+
+async def api_referrals(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    settings = await db.get_settings()
+    uid = int(user["user_id"])
+    rows = await db.fetchall(
+        "SELECT first_name, username, total_taps, referral_rewarded, created_at FROM users WHERE referred_by = ? ORDER BY created_at DESC LIMIT 50",
+        (uid,),
+    )
+    friends = [
+        {
+            "name": r["first_name"] or r["username"] or "Foydalanuvchi",
+            "total_taps": int(r["total_taps"]),
+            "active": bool(r["referral_rewarded"]),
+            "created_at": float(r["created_at"]),
+        }
+        for r in rows
+    ]
+    bot_uname = bot_svc.bot_username or "bot"
+    short = f"/{MINI_APP_SHORT_NAME}" if MINI_APP_SHORT_NAME else ""
+    return json_ok(
+        {
+            "ref_link": f"https://t.me/{bot_uname}{short}?startapp=r{uid}",
+            "total_referrals": int(user["total_referrals"]),
+            "active_referrals": int(user["active_referrals"]),
+            "referral_reward_uc": round(int(settings["referral_reward_x100"]) / 100, 2),
+            "referral_min_taps": int(settings["referral_min_taps"]),
+            "friends": friends,
+        }
+    )
+
+
+async def api_missions(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, _ = ctx
+    rows = await db.fetchall(
+        """
+        SELECT m.*, um.status AS user_status, um.started_at
+        FROM missions m
+        LEFT JOIN user_missions um ON um.mission_id = m.id AND um.user_id = ?
+        WHERE m.is_active = 1 ORDER BY m.id DESC
+        """,
+        (int(user["user_id"]),),
+    )
+    return json_ok(
+        {
+            "missions": [
+                {
+                    "id": int(r["id"]),
+                    "title": r["title"],
+                    "reward_uc": round(int(r["reward_x100"]) / 100, 2),
+                    "url": r["url"],
+                    "type": r["type"],
+                    "status": r["user_status"] or "none",
+                    "started_at": float(r["started_at"] or 0),
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def api_missions_start(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, _ = ctx
+    body = await read_json_body(request)
+    if not body or not str(body.get("mission_id", "")).isdigit():
+        return json_err("Noto'g'ri missiya", 400)
+    try:
+        res = await db.start_mission(int(user["user_id"]), int(body["mission_id"]))
+        return json_ok({"url": res["mission"]["url"], "wait_seconds": res["wait_seconds"], "started_at": res["started_at"]})
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+
+async def api_missions_claim(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    body = await read_json_body(request)
+    if not body or not str(body.get("mission_id", "")).isdigit():
+        return json_err("Noto'g'ri missiya", 400)
+
+    mid = int(body["mission_id"])
+    m = await db.fetchone("SELECT * FROM missions WHERE id = ? AND is_active = 1", (mid,))
+    if not m:
+        return json_err("Missiya topilmadi", 404)
+
+    if m["type"] in ("tg_public", "tg_private"):
+        chat_id = (m["tg_chat_id"] or "").strip()
+        if not chat_id:
+            return json_err("Kanal ID sozlanmagan", 400)
+        if not await bot_svc.is_subscribed(chat_id, int(user["user_id"]), force=True):
+            return json_err("Siz hali Telegram kanalga obuna bo'lmadingiz!", 400)
+
+    try:
+        return json_ok(await db.complete_mission(int(user["user_id"]), mid))
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+
+async def api_shop_list(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    _, db, _ = ctx
+    settings = await db.get_settings()
+    rows = await db.fetchall(
+        "SELECT id, title, uc_amount, price_uzs FROM shop_products WHERE is_active = 1 ORDER BY sort_order ASC, id ASC"
+    )
+    return json_ok(
+        {
+            "products": [
+                {"id": int(r["id"]), "title": r["title"], "uc_amount": int(r["uc_amount"]), "price_uzs": int(r["price_uzs"])}
+                for r in rows
+            ],
+            "shop_admin_username": settings["shop_admin_username"].lstrip("@"),
+        }
+    )
+
+
+async def api_shop_order(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+
+    pubg_id = validate_pubg_id(str(body.get("pubg_id", "")))
+    if not pubg_id:
+        return json_err("PUBG ID faqat raqamlardan (6-15 xonali) iborat bo'lishi kerak!", 400)
+    try:
+        product_id = int(body.get("product_id"))
+    except (TypeError, ValueError):
+        return json_err("Mahsulot noto'g'ri", 400)
+
+    try:
+        order = await db.create_shop_order(int(user["user_id"]), product_id, pubg_id)
+    except PermissionError as exc:
+        return json_err(str(exc), 403)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+    uname = f"@{order['username']}" if order["username"] else html.escape(order["first_name"])
+    asyncio.create_task(
+        bot_svc.notify_admins(
+            f"🛒 <b>Yangi Do'kon buyurtmasi #{order['order_id']}</b>\n"
+            f"👤 Foydalanuvchi: {uname} (<code>{user['user_id']}</code>)\n"
+            f"🎮 PUBG ID: <code>{pubg_id}</code>\n"
+            f"💎 Miqdor: <b>{order['uc_amount']} UC</b>\n"
+            f"💰 Narx: <b>{order['price_uzs']:,} so'm</b>"
+        )
+    )
+    return json_ok(
+        {
+            "order_id": order["order_id"],
+            "admin_username": order["admin_username"],
+            "message_text": f"Salom! Men {pubg_id} ga {order['uc_amount']} UC sotib olmoqchiman.",
+        }
+    )
+
+
+async def api_withdraw_get(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, _ = ctx
+    settings = await db.get_settings()
+    rows = await db.fetchall(
+        "SELECT id, pubg_id, amount_x100, status, admin_note, created_at FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+        (int(user["user_id"]),),
+    )
+    return json_ok(
+        {
+            "history": [
+                {
+                    "id": int(r["id"]),
+                    "pubg_id": r["pubg_id"],
+                    "amount_uc": round(int(r["amount_x100"]) / 100, 2),
+                    "status": r["status"],
+                    "admin_note": r["admin_note"],
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ],
+            "min_withdraw_uc": round(int(settings["min_withdraw_uc_x100"]) / 100, 2),
+            "min_withdraw_refs": int(settings["min_withdraw_refs"]),
+        }
+    )
+
+
+async def api_withdraw_post(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, bot_svc = ctx
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+
+    pubg_id = validate_pubg_id(str(body.get("pubg_id", "")))
+    if not pubg_id:
+        return json_err("PUBG ID faqat raqamlardan (6-15 xonali) iborat bo'lishi kerak!", 400)
+    try:
+        amount_uc = float(body.get("amount_uc", 0))
+    except (TypeError, ValueError):
+        return json_err("UC miqdori noto'g'ri", 400)
+    if amount_uc != amount_uc or amount_uc <= 0 or amount_uc > 100000:
+        return json_err("UC miqdori noto'g'ri", 400)
+
+    settings = await db.get_settings()
+    if settings["mandatory_channel_id"]:
+        if not await bot_svc.is_subscribed(settings["mandatory_channel_id"], int(user["user_id"]), force=True):
+            return json_err("Yechish uchun avval asosiy kanalga obuna bo'ling!", 403)
+
+    try:
+        res = await db.create_withdrawal(int(user["user_id"]), pubg_id, amount_uc)
+    except PermissionError as exc:
+        return json_err(str(exc), 403)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+    uname = f"@{res['username']}" if res["username"] else html.escape(res["first_name"])
+    asyncio.create_task(
+        bot_svc.notify_admins(
+            f"💸 <b>Yangi UC yechish so'rovi #{res['withdrawal_id']}</b>\n"
+            f"👤 Foydalanuvchi: {uname} (<code>{user['user_id']}</code>)\n"
+            f"🎮 PUBG ID: <code>{pubg_id}</code>\n"
+            f"💎 Miqdor: <b>{res['amount_uc']} UC</b>"
+        )
+    )
+    return json_ok(
+        {
+            "withdrawal_id": res["withdrawal_id"],
+            "balance_uc": res["balance_uc"],
+            "message": "Taxminan 24 soat ichida UC balansingizga tashlanadi",
+        }
+    )
+
+
+async def api_ad_reward(request: web.Request) -> web.Response:
+    ctx = await require_user(request)
+    if not ctx:
+        return json_err("Avtorizatsiya talab qilinadi", 401)
+    user, db, _ = ctx
+    try:
+        return json_ok(await db.reward_ad_energy(int(user["user_id"])))
+    except PermissionError as exc:
+        return json_err(str(exc), 403)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+
+
+# --- ADMIN PANEL ENDPOINTLAR ---
+
+async def admin_login(request: web.Request) -> web.Response:
+    limiter: LoginRateLimiter = request.app["login_limiter"]
+    ip = get_client_ip(request)
+    blocked_sec = limiter.check_blocked(ip)
+    if blocked_sec > 0:
+        return json_err(f"Ko'p noto'g'ri urinish! {blocked_sec} soniyadan keyin urinib ko'ring.", 429)
+
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Parol kiriting", 400)
+    if not verify_admin_password(str(body.get("password", "")), ADMIN_PASSWORD):
+        rem = limiter.record_failure(ip)
+        if rem == 0:
+            return json_err("5 marta xato kiritildi. 15 daqiqaga bloklandingiz!", 429)
+        return json_err(f"Parol noto'g'ri! Qolgan urinishlar: {rem}", 401)
+
+    limiter.reset(ip)
+    token = create_signed_token({"role": "admin", "exp": int(time.time()) + 7200}, SESSION_SECRET)
+    return json_ok({"token": token, "expires_in": 7200})
+
+
+async def admin_dashboard(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    db: Database = request.app["db"]
+    settings = await db.get_settings()
+    today = today_uz_str()
+    stats_row = await db.fetchone(
+        """
+        SELECT COUNT(*) AS total_users,
+               COALESCE(SUM(CASE WHEN last_tap_date = ? THEN 1 ELSE 0 END), 0) AS active_today,
+               COALESCE(SUM(balance_x100), 0) AS total_balance_x100,
+               COALESCE(SUM(total_taps), 0) AS total_taps,
+               COALESCE(SUM(CASE WHEN is_banned = 1 THEN 1 ELSE 0 END), 0) AS banned_users
+        FROM users
+        """,
+        (today,),
+    )
+    w_stats = await db.fetchone(
+        "SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_withdrawals, COALESCE(SUM(CASE WHEN status = 'approved' THEN amount_x100 ELSE 0 END), 0) AS approved_uc_x100 FROM withdrawals"
+    )
+    o_stats = await db.fetchone(
+        "SELECT COUNT(*) AS total_orders, COALESCE(SUM(CASE WHEN status = 'completed' THEN price_uzs ELSE 0 END), 0) AS completed_sales_uzs FROM shop_orders"
+    )
+    return json_ok(
+        {
+            "stats": {
+                "total_users": int(stats_row["total_users"]),
+                "active_today": int(stats_row["active_today"]),
+                "total_balance_uc": round(int(stats_row["total_balance_x100"]) / 100, 2),
+                "total_taps": int(stats_row["total_taps"]),
+                "banned_users": int(stats_row["banned_users"]),
+                "pending_withdrawals": int(w_stats["pending_withdrawals"]),
+                "approved_uc": round(int(w_stats["approved_uc_x100"]) / 100, 2),
+                "total_orders": int(o_stats["total_orders"]),
+                "completed_sales_uzs": int(o_stats["completed_sales_uzs"]),
+            },
+            "settings": settings,
+        }
+    )
+
+
+async def admin_update_settings(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri ma'lumot", 400)
+    db: Database = request.app["db"]
+    updates: dict[str, str] = {}
+
+    if "theme" in body:
+        theme = str(body["theme"])
+        if theme not in ("winter", "spring", "summer", "autumn"):
+            return json_err("Fon turi noto'g'ri", 400)
+        updates["theme"] = theme
+
+    int_fields = {
+        "tap_uc_x100": (1, 1000),
+        "max_energy": (100, 50000),
+        "daily_tap_limit": (100, 100000),
+        "referral_reward_x100": (0, 50000),
+        "referral_min_taps": (1, 10000),
+        "min_withdraw_uc_x100": (100, 1000000),
+        "min_withdraw_refs": (0, 1000),
+        "ad_energy_reward": (0, 10000),
+    }
+    for key, (mn, mx) in int_fields.items():
+        if key in body:
+            try:
+                val = int(body[key])
+            except (TypeError, ValueError):
+                return json_err(f"{key} butun son bo'lishi kerak", 400)
+            if not (mn <= val <= mx):
+                return json_err(f"{key} {mn} va {mx} orasida bo'lishi kerak", 400)
+            updates[key] = str(val)
+
+    if "shop_admin_username" in body:
+        updates["shop_admin_username"] = clean_text(str(body["shop_admin_username"]), 64).lstrip("@")
+    if "mandatory_channel_id" in body:
+        updates["mandatory_channel_id"] = clean_text(str(body["mandatory_channel_id"]), 64)
+    if "mandatory_channel_url" in body:
+        raw_url = str(body["mandatory_channel_url"]).strip()
+        if raw_url and not validate_url(raw_url):
+            return json_err("Kanal havolasi https:// bilan boshlanishi kerak", 400)
+        updates["mandatory_channel_url"] = raw_url
+    if "mandatory_channel_title" in body:
+        updates["mandatory_channel_title"] = clean_text(str(body["mandatory_channel_title"]), 80) or "Asosiy kanal"
+    if "adsgram_block_id" in body:
+        updates["adsgram_block_id"] = clean_text(str(body["adsgram_block_id"]), 64)
+
+    async with db.transaction() as conn:
+        for k, v in updates.items():
+            await conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, v),
+            )
+    return json_ok({"settings": await db.get_settings()})
+
+
+async def admin_withdrawals_list(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    db: Database = request.app["db"]
+    status_filter = request.query.get("status", "pending")
+    if status_filter == "all":
+        rows = await db.fetchall(
+            "SELECT w.*, u.username, u.first_name, u.active_referrals FROM withdrawals w LEFT JOIN users u ON u.user_id = w.user_id ORDER BY w.id DESC LIMIT 100"
+        )
+    else:
+        rows = await db.fetchall(
+            "SELECT w.*, u.username, u.first_name, u.active_referrals FROM withdrawals w LEFT JOIN users u ON u.user_id = w.user_id WHERE w.status = ? ORDER BY w.id DESC LIMIT 100",
+            (status_filter,),
+        )
+    return json_ok(
+        {
+            "withdrawals": [
+                {
+                    "id": int(r["id"]),
+                    "user_id": int(r["user_id"]),
+                    "username": r["username"] or "",
+                    "first_name": r["first_name"] or "",
+                    "active_referrals": int(r["active_referrals"] or 0),
+                    "pubg_id": r["pubg_id"],
+                    "amount_uc": round(int(r["amount_x100"]) / 100, 2),
+                    "status": r["status"],
+                    "admin_note": r["admin_note"],
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def admin_withdrawal_approve(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+    try:
+        res = await db.process_withdrawal_admin(int(request.match_info["id"]), approve=True)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+    asyncio.create_task(
+        bot_svc.notify_user(
+            res["user_id"],
+            f"✅ <b>Tabriklaymiz!</b>\n🎮 PUBG ID: <code>{res['pubg_id']}</code>\n💎 <b>{res['amount_uc']} UC</b> yechish so'rovingiz <b>tasdiqlandi</b>!",
+        )
+    )
+    return json_ok(res)
+
+
+async def admin_withdrawal_reject(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    body = await read_json_body(request)
+    note = clean_text((body or {}).get("note", ""), 300) or "Admin tomonidan rad etildi"
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+    try:
+        res = await db.process_withdrawal_admin(int(request.match_info["id"]), approve=False, note=note)
+    except ValueError as exc:
+        return json_err(str(exc), 400)
+    asyncio.create_task(
+        bot_svc.notify_user(
+            res["user_id"],
+            f"❌ <b>UC yechish so'rovingiz rad etildi.</b>\n💎 Qaytarilgan summa: <b>{res['amount_uc']} UC</b>\n📝 Sabab: {html.escape(note)}",
+        )
+    )
+    return json_ok(res)
+
+
+async def admin_missions_list(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    rows = await request.app["db"].fetchall("SELECT * FROM missions ORDER BY id DESC")
+    return json_ok(
+        {
+            "missions": [
+                {
+                    "id": int(r["id"]),
+                    "title": r["title"],
+                    "reward_uc": round(int(r["reward_x100"]) / 100, 2),
+                    "url": r["url"],
+                    "type": r["type"],
+                    "tg_chat_id": r["tg_chat_id"],
+                    "is_active": bool(r["is_active"]),
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def admin_missions_create(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    title = clean_text(body.get("title"), 120)
+    url = validate_url(body.get("url"))
+    mtype = str(body.get("type", ""))
+    tg_chat_id = clean_text(body.get("tg_chat_id", ""), 64)
+    try:
+        reward_x100 = int(round(float(body.get("reward_uc", 0)) * 100))
+    except (TypeError, ValueError):
+        return json_err("Mukofot noto'g'ri", 400)
+    if not title or not url or mtype not in ("tg_public", "tg_private", "instagram", "youtube"):
+        return json_err("Sarlavha, havola va tur to'g'ri kiritilishi shart", 400)
+    if mtype in ("tg_public", "tg_private") and not tg_chat_id:
+        return json_err("Telegram kanal ID/@username kiriting", 400)
+    if reward_x100 <= 0 or reward_x100 > 100000:
+        return json_err("Mukofot noto'g'ri", 400)
+    async with request.app["db"].transaction() as conn:
+        cur = await conn.execute(
+            "INSERT INTO missions (title, reward_x100, url, type, tg_chat_id, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+            (title, reward_x100, url, mtype, tg_chat_id, time.time()),
+        )
+        return json_ok({"id": cur.lastrowid})
+
+
+async def admin_missions_update(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    mid = int(request.match_info["id"])
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    title = clean_text(body.get("title"), 120)
+    url = validate_url(body.get("url"))
+    mtype = str(body.get("type", ""))
+    tg_chat_id = clean_text(body.get("tg_chat_id", ""), 64)
+    is_active = 1 if body.get("is_active", True) else 0
+    try:
+        reward_x100 = int(round(float(body.get("reward_uc", 0)) * 100))
+    except (TypeError, ValueError):
+        return json_err("Mukofot noto'g'ri", 400)
+    if not title or not url or mtype not in ("tg_public", "tg_private", "instagram", "youtube"):
+        return json_err("Ma'lumotlar to'liq emas", 400)
+    async with request.app["db"].transaction() as conn:
+        await conn.execute(
+            "UPDATE missions SET title = ?, reward_x100 = ?, url = ?, type = ?, tg_chat_id = ?, is_active = ? WHERE id = ?",
+            (title, reward_x100, url, mtype, tg_chat_id, is_active, mid),
+        )
+    return json_ok()
+
+
+async def admin_missions_delete(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    mid = int(request.match_info["id"])
+    async with request.app["db"].transaction() as conn:
+        await conn.execute("DELETE FROM user_missions WHERE mission_id = ?", (mid,))
+        await conn.execute("DELETE FROM missions WHERE id = ?", (mid,))
+    return json_ok()
+
+
+async def admin_shop_list(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    rows = await request.app["db"].fetchall("SELECT * FROM shop_products ORDER BY sort_order ASC, id ASC")
+    return json_ok(
+        {
+            "products": [
+                {
+                    "id": int(r["id"]),
+                    "title": r["title"],
+                    "uc_amount": int(r["uc_amount"]),
+                    "price_uzs": int(r["price_uzs"]),
+                    "is_active": bool(r["is_active"]),
+                    "sort_order": int(r["sort_order"]),
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def admin_shop_create(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    try:
+        uc_amount = int(body.get("uc_amount"))
+        price_uzs = int(body.get("price_uzs"))
+        sort_order = int(body.get("sort_order", 0))
+    except (TypeError, ValueError):
+        return json_err("Sonlar noto'g'ri", 400)
+    title = clean_text(body.get("title") or f"{uc_amount} UC", 80)
+    if uc_amount <= 0 or price_uzs <= 0:
+        return json_err("UC va narx 0 dan katta bo'lishi kerak", 400)
+    async with request.app["db"].transaction() as conn:
+        cur = await conn.execute(
+            "INSERT INTO shop_products (title, uc_amount, price_uzs, is_active, sort_order, created_at) VALUES (?, ?, ?, 1, ?, ?)",
+            (title, uc_amount, price_uzs, sort_order, time.time()),
+        )
+        return json_ok({"id": cur.lastrowid})
+
+
+async def admin_shop_update(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    pid = int(request.match_info["id"])
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    try:
+        uc_amount = int(body.get("uc_amount"))
+        price_uzs = int(body.get("price_uzs"))
+        sort_order = int(body.get("sort_order", 0))
+    except (TypeError, ValueError):
+        return json_err("Sonlar noto'g'ri", 400)
+    title = clean_text(body.get("title") or f"{uc_amount} UC", 80)
+    is_active = 1 if body.get("is_active", True) else 0
+    if uc_amount <= 0 or price_uzs <= 0:
+        return json_err("UC va narx 0 dan katta bo'lishi kerak", 400)
+    async with request.app["db"].transaction() as conn:
+        await conn.execute(
+            "UPDATE shop_products SET title = ?, uc_amount = ?, price_uzs = ?, is_active = ?, sort_order = ? WHERE id = ?",
+            (title, uc_amount, price_uzs, is_active, sort_order, pid),
+        )
+    return json_ok()
+
+
+async def admin_shop_delete(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    async with request.app["db"].transaction() as conn:
+        await conn.execute("DELETE FROM shop_products WHERE id = ?", (int(request.match_info["id"]),))
+    return json_ok()
+
+
+async def admin_orders_list(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    rows = await request.app["db"].fetchall(
+        "SELECT o.*, u.username, u.first_name FROM shop_orders o LEFT JOIN users u ON u.user_id = o.user_id ORDER BY o.id DESC LIMIT 100"
+    )
+    return json_ok(
+        {
+            "orders": [
+                {
+                    "id": int(r["id"]),
+                    "user_id": int(r["user_id"]),
+                    "username": r["username"] or "",
+                    "first_name": r["first_name"] or "",
+                    "uc_amount": int(r["uc_amount"]),
+                    "price_uzs": int(r["price_uzs"]),
+                    "pubg_id": r["pubg_id"],
+                    "status": r["status"],
+                    "created_at": float(r["created_at"]),
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def admin_order_status(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    oid = int(request.match_info["id"])
+    body = await read_json_body(request)
+    status = str((body or {}).get("status", ""))
+    if status not in ("pending", "completed", "cancelled"):
+        return json_err("Holat noto'g'ri", 400)
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+    async with db.transaction() as conn:
+        async with conn.execute("SELECT * FROM shop_orders WHERE id = ?", (oid,)) as cur:
+            order = await cur.fetchone()
+        if not order:
+            return json_err("Buyurtma topilmadi", 404)
+        await conn.execute("UPDATE shop_orders SET status = ?, processed_at = ? WHERE id = ?", (status, time.time(), oid))
+    if status == "completed":
+        asyncio.create_task(
+            bot_svc.notify_user(
+                int(order["user_id"]),
+                f"✅ Do'kondagi buyurtmangiz (#{oid}) bajarildi!\n🎮 PUBG ID: <code>{order['pubg_id']}</code> ga <b>{order['uc_amount']} UC</b> tushirildi.",
+            )
+        )
+    return json_ok()
+
+
+async def admin_users_list(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    db: Database = request.app["db"]
+    q = clean_text(request.query.get("q", ""), 64)
+    if q:
+        if q.isdigit():
+            rows = await db.fetchall(
+                "SELECT * FROM users WHERE user_id = ? OR username LIKE ? ORDER BY last_active_at DESC LIMIT 50",
+                (int(q), f"%{q}%"),
+            )
+        else:
+            rows = await db.fetchall(
+                "SELECT * FROM users WHERE username LIKE ? OR first_name LIKE ? ORDER BY last_active_at DESC LIMIT 50",
+                (f"%{q}%", f"%{q}%"),
+            )
+    else:
+        rows = await db.fetchall("SELECT * FROM users ORDER BY last_active_at DESC LIMIT 50")
+    return json_ok(
+        {
+            "users": [
+                {
+                    "user_id": int(r["user_id"]),
+                    "username": r["username"],
+                    "first_name": r["first_name"],
+                    "balance_uc": round(int(r["balance_x100"]) / 100, 2),
+                    "total_taps": int(r["total_taps"]),
+                    "active_referrals": int(r["active_referrals"]),
+                    "total_referrals": int(r["total_referrals"]),
+                    "suspicious_score": int(r["suspicious_score"]),
+                    "is_banned": bool(r["is_banned"]),
+                    "ban_reason": r["ban_reason"],
+                }
+                for r in rows
+            ]
+        }
+    )
+
+
+async def admin_user_uc(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    uid = int(request.match_info["id"])
+    body = await read_json_body(request)
+    if not body:
+        return json_err("Noto'g'ri so'rov", 400)
+    try:
+        amount_uc = float(body.get("amount_uc", 0))
+    except (TypeError, ValueError):
+        return json_err("UC miqdori noto'g'ri", 400)
+    if amount_uc == 0 or abs(amount_uc) > 100000:
+        return json_err("UC miqdori noto'g'ri", 400)
+    reason = clean_text(body.get("reason", ""), 200) or "Admin tomonidan o'zgartirildi"
+    db: Database = request.app["db"]
+    bot_svc: BotService = request.app["bot_svc"]
+    try:
+        res = await db.adjust_user_uc(uid, amount_uc, reason)
+    except ValueError as exc:
+        return json_err(str(exc), 404)
+    sign = "+" if res["delta_uc"] > 0 else ""
+    asyncio.create_task(
+        bot_svc.notify_user(
+            uid,
+            f"💎 <b>Balansingiz o'zgartirildi: {sign}{res['delta_uc']} UC</b>\nYangi balans: <b>{res['new_balance_uc']} UC</b>\nIzoh: {html.escape(reason)}",
+        )
+    )
+    return json_ok(res)
+
+
+async def admin_user_ban(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    uid = int(request.match_info["id"])
+    body = await read_json_body(request)
+    is_banned = 1 if (body or {}).get("is_banned", True) else 0
+    reason = clean_text((body or {}).get("ban_reason", ""), 200)
+    async with request.app["db"].transaction() as conn:
+        await conn.execute(
+            "UPDATE users SET is_banned = ?, ban_reason = ? WHERE user_id = ?",
+            (is_banned, reason if is_banned else "", uid),
+        )
+    return json_ok({"user_id": uid, "is_banned": bool(is_banned)})
+
+
+async def admin_broadcast_start(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    body = await read_json_body(request)
+    text = clean_text((body or {}).get("text", ""), 3500, allow_newlines=True)
+    if not text:
+        return json_err("Xabar matni bo'sh bo'lmasligi kerak", 400)
+    bot_svc: BotService = request.app["bot_svc"]
+    if not await bot_svc.start_broadcast(text):
+        return json_err("Oldingi ommaviy xabar yuborilishi hali tugamagan!", 409)
+    return json_ok({"state": bot_svc.broadcast_state})
+
+
+async def admin_broadcast_status(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    return json_ok({"state": request.app["bot_svc"].broadcast_state})
+
+
+async def admin_manual_backup(request: web.Request) -> web.Response:
+    if not require_admin(request):
+        return json_err("Ruxsat yo'q", 401)
+    return json_ok({"filename": await request.app["db"].create_backup()})
+
+
+# ==============================================================================
+# 7. ISHGA TUSHIRISH VA KUNLIK BACKUP
+# ==============================================================================
+
+async def daily_backup_loop(db: Database) -> None:
+    while True:
+        try:
+            await asyncio.sleep(86400)
+            fname = await db.create_backup()
+            logger.info("Kunlik baza nusxasi yaratildi: %s", fname)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("Backup xatoligi: %s", exc)
+
+
+async def on_startup(app: web.Application) -> None:
+    db: Database = app["db"]
+    await db.connect()
+    fname = await db.create_backup()
+    logger.info("Boshlang'ich backup yaratildi: %s", fname)
+    await app["bot_svc"].start()
+    app["backup_task"] = asyncio.create_task(daily_backup_loop(db))
+
+
+async def on_cleanup(app: web.Application) -> None:
+    backup_task: asyncio.Task | None = app.get("backup_task")
+    if backup_task:
+        backup_task.cancel()
+        try:
+            await backup_task
+        except asyncio.CancelledError:
+            pass
+    await app["bot_svc"].stop()
+    await app["db"].close()
+
+
+def create_app() -> web.Application:
+    db = Database(DB_PATH, BACKUP_DIR)
+    bot_svc = BotService(BOT_TOKEN, WEBAPP_URL, ADMIN_TELEGRAM_IDS, db)
+    app = web.Application(client_max_size=65536)
+    app["db"] = db
+    app["bot_svc"] = bot_svc
+    app["login_limiter"] = LoginRateLimiter()
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+
+    # Mini App yo'llari
+    app.router.add_get("/", serve_index)
+    app.router.add_get("/health", health)
+    app.router.add_post("/api/auth", api_auth)
+    app.router.add_get("/api/state", api_state)
+    app.router.add_post("/api/check-subscription", api_check_subscription)
+    app.router.add_post("/api/tap", api_tap)
+    app.router.add_post("/api/spin", api_spin)
+    app.router.add_get("/api/referrals", api_referrals)
+    app.router.add_get("/api/missions", api_missions)
+    app.router.add_post("/api/missions/start", api_missions_start)
+    app.router.add_post("/api/missions/claim", api_missions_claim)
+    app.router.add_get("/api/shop", api_shop_list)
+    app.router.add_post("/api/shop/order", api_shop_order)
+    app.router.add_get("/api/withdraw", api_withdraw_get)
+    app.router.add_post("/api/withdraw", api_withdraw_post)
+    app.router.add_post("/api/ad-reward", api_ad_reward)
+
+    # Yashirin Admin Panel yo'llari
+    ap = f"/{ADMIN_PATH}"
+    app.router.add_get(ap, serve_admin)
+    app.router.add_get(f"{ap}/", serve_admin)
+    app.router.add_post(f"{ap}/api/login", admin_login)
+    app.router.add_get(f"{ap}/api/dashboard", admin_dashboard)
+    app.router.add_post(f"{ap}/api/settings", admin_update_settings)
+    app.router.add_get(f"{ap}/api/withdrawals", admin_withdrawals_list)
+    app.router.add_post(f"{ap}/api/withdrawals/{{id:\\d+}}/approve", admin_withdrawal_approve)
+    app.router.add_post(f"{ap}/api/withdrawals/{{id:\\d+}}/reject", admin_withdrawal_reject)
+    app.router.add_get(f"{ap}/api/missions", admin_missions_list)
+    app.router.add_post(f"{ap}/api/missions", admin_missions_create)
+    app.router.add_put(f"{ap}/api/missions/{{id:\\d+}}", admin_missions_update)
+    app.router.add_delete(f"{ap}/api/missions/{{id:\\d+}}", admin_missions_delete)
+    app.router.add_get(f"{ap}/api/shop", admin_shop_list)
+    app.router.add_post(f"{ap}/api/shop", admin_shop_create)
+    app.router.add_put(f"{ap}/api/shop/{{id:\\d+}}", admin_shop_update)
+    app.router.add_delete(f"{ap}/api/shop/{{id:\\d+}}", admin_shop_delete)
+    app.router.add_get(f"{ap}/api/orders", admin_orders_list)
+    app.router.add_post(f"{ap}/api/orders/{{id:\\d+}}/status", admin_order_status)
+    app.router.add_get(f"{ap}/api/users", admin_users_list)
+    app.router.add_post(f"{ap}/api/users/{{id:\\d+}}/uc", admin_user_uc)
+    app.router.add_post(f"{ap}/api/users/{{id:\\d+}}/ban", admin_user_ban)
+    app.router.add_post(f"{ap}/api/broadcast", admin_broadcast_start)
+    app.router.add_get(f"{ap}/api/broadcast/status", admin_broadcast_status)
+    app.router.add_post(f"{ap}/api/backup", admin_manual_backup)
+
+    logger.info("Mini App: http://%s:%s/", HOST, PORT)
+    logger.info("Admin Panel: http://%s:%s%s", HOST, PORT, ap)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(create_app(), host=HOST, port=PORT, access_log=None)
+```
